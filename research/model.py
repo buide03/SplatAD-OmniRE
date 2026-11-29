@@ -361,8 +361,9 @@ class PedestrianModel(SplatADModel):
                 route.update(colour_seed_points=len(points), colour_seed_lidar=int((source == 0).sum()),
                              colour_matched=round(paint(person, points, colours, len(times) // 2), 3))
             self.person_index[uuid] = len(self.people)
-            if fit.keypoint_observations or fit.lidar_frames:
-                self.far_fits[str(len(self.people))] = fit
+            # Every far walker keeps its fit: without keypoints or LiDAR it still has the gait prior and
+            # the acceleration term, which are all that hold its per-frame pose to the walk.
+            self.far_fits[str(len(self.people))] = fit
             self.people.append(person)
             moved.append(index)
         return moved

@@ -864,3 +864,15 @@ def test_one_twisted_frame_is_pulled_back_toward_its_neighbours():
     (accel + prior).backward()
     grad = walker.body.grad
     assert grad[7, 3].abs().sum() > 0 and grad[:, 3].abs().sum(-1).argmax() == 7
+
+
+def test_far_walker_without_evidence_still_keeps_to_its_gait(pedestrian_model_class, monkeypatch):
+    model = build_model(pedestrian_model_class, monkeypatch, "R3")
+    assert list(model.far_fits) == ["1"] and model.actor_routes[2]["keypoint_observations"] == 0
+    walker = model.people[1]
+    with torch.no_grad():
+        walker.body[5, 3] = torch.tensor(about(30, "x"))
+    losses = model.far_losses()
+    assert set(losses) == {"r3_gait_prior", "r3_pose_accel"}
+    sum(losses.values()).backward()
+    assert walker.body.grad[5, 3].abs().sum() > 0
