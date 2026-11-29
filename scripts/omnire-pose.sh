@@ -30,6 +30,22 @@ mkdir -p "$hmr_cache/data/smpl" "$phalp_models"
 ln -sfn "$smpl" "$hmr_cache/data/smpl/SMPL_NEUTRAL.pkl"
 # PHALP checks its own cache before attempting the obsolete SMPL download.
 ln -sfn "$smpl" "$phalp_models/SMPL_NEUTRAL.pkl"
+# The Berkeley host of hmr2_data.tar.gz answers 403 since 2026-11-29. The authors' Hugging Face Space
+# holds the same released checkpoint and the files load_hmr2 reads; download_models() skips its
+# download once a file named hmr2_data.tar.gz exists, so an empty archive stands in for it.
+hmr_ckpt="logs/train/multiruns/hmr2/0/checkpoints/epoch=35-step=1000000.ckpt"
+hmr_sha256="c9ea09c834161468638c9de7a782c614e300c622709bf52967274c543ec72fcf"
+if [[ ! -s "$hmr_cache/$hmr_ckpt" ]]; then
+    hmr_mirror="https://huggingface.co/spaces/brjathu/HMR2.0/resolve/main"
+    for file in "$hmr_ckpt" logs/train/multiruns/hmr2/0/model_config.yaml \
+        logs/train/multiruns/hmr2/0/dataset_config.yaml data/SMPL_to_J19.pkl data/smpl_mean_params.npz; do
+        mkdir -p "$(dirname "$hmr_cache/$file")"
+        curl -fL --retry 5 --retry-delay 10 -o "$hmr_cache/$file.part" "$hmr_mirror/$file"
+        mv -f "$hmr_cache/$file.part" "$hmr_cache/$file"
+    done
+    echo "$hmr_sha256  $hmr_cache/$hmr_ckpt" | sha256sum -c -
+fi
+[[ -e "$hmr_cache/hmr2_data.tar.gz" ]] || tar -czf "$hmr_cache/hmr2_data.tar.gz" -T /dev/null
 stage="$(mktemp -d "${TMPDIR:-/tmp}/pandaset-pose-$scene.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 # The one-worker converter passes scene IDs directly. Use its normal converter with padded IDs.
