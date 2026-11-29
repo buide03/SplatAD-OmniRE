@@ -21,7 +21,10 @@ more terms keep the per-frame poses on that gait:
 * gait prior: Geman-McClure of each joint's angle from its gait pose, three times stronger for
   joints no keypoint observes and for frames without a visible keypoint (occluded, out of view);
 * pose acceleration: second difference over consecutive frames of each joint's rotation away from
-  the gait, on the whole sequence at every step, so one frame cannot twist alone.
+  the gait, on the whole sequence at every step, so one frame cannot twist alone;
+* shape anchor: each Gaussian's canonical position stays within SHAPE_FREE_M of its SMPL vertex.
+  Its skinning weights are those of that vertex, so a Gaussian that drifts from a hand to the chest
+  would still swing with the hand and smear around the body.
 """
 import math
 
@@ -50,6 +53,8 @@ WARP_STEPS = (0.15, 0.075)
 WARP_LIMIT = 0.35  # Cycles of drift at a knot.
 WARP_PRIOR = 0.5  # Search cost per squared cycle of drift.
 WARP_MIN_KEYPOINTS = 8
+SHAPE_FREE_M = 0.03  # Canonical drift allowed for free; beyond it a Huber penalty.
+SHAPE_HUBER_M = 0.02
 
 
 def gmof(squared, sigma):
@@ -218,6 +223,12 @@ class FarFit(nn.Module):
         accel = offset[:-2] - 2 * offset[1:-1] + offset[2:]
         # Charbonnier: the norm, smooth at zero.
         return ((accel.square().sum(-1) + 1e-6).sqrt() - 1e-3)[self.accel_ok].mean()
+
+    def shape_anchor_loss(self, person):
+        """Mean Huber penalty of each Gaussian's canonical drift from its SMPL vertex beyond SHAPE_FREE_M."""
+        drift = ((person.means - person.vertices).square().sum(-1) + 1e-12).sqrt()
+        excess = (drift - SHAPE_FREE_M).clamp_min(0)
+        return F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=SHAPE_HUBER_M)
 
     def lidar_loss(self, person, frames=None):
         """Mean penalty of the returns of ``frames`` random sweeps (all when None) to the posed Gaussians."""

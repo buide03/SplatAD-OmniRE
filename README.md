@@ -60,6 +60,7 @@ R3 hiện tại thay MLP bằng khung xương có dáng đi chuẩn, rồi buộ
    - `r3_keypoint`: 12 khớp SMPL (vai, khuỷu, cổ tay, hông, gối, cổ chân) chiếu bằng camera của từng quan sát, so với keypoint có độ tin cậy ≥ 0,3, sai số tính theo chiều cao bbox. Tay và chân mỗi nhóm lấy cách gán trái/phải khớp hơn, vì ViTPose hay đảo trái/phải ở người cao dưới 100 px (người áo trắng ở frame 53–55 đổi chân mỗi frame);
    - `r3_gait_prior`: Geman–McClure (σ = 0,3 rad) của góc lệch mỗi khớp khỏi pose dáng đi đã khớp, trên mọi frame; khớp không có keypoint (cột sống, cổ, đầu, bàn chân, bàn tay) và frame không còn keypoint nào (bị che, ra khỏi ảnh) nặng gấp 3;
    - `r3_pose_accel`: gia tốc góc (sai phân bậc hai qua các frame liền kề) của phần lệch khỏi dáng đi, tính trên cả chuỗi ở mỗi bước, nên một frame không thể vặn riêng;
+   - `r3_shape_anchor`: Gaussian của người xa đi theo khớp bằng LBS với trọng số skinning SMPL của đỉnh gốc. Vị trí ở tư thế chuẩn (`means`) được lệch tự do 3 cm khỏi đỉnh đó, quá 3 cm bị phạt Huber. Không có loss này, một Gaussian trôi từ tay sang ngực vẫn vung theo tay và tạo vệt quanh người;
    - `r3_lidar_fit`: khoảng cách từ mỗi điểm LiDAR của 4 khung ngẫu nhiên tới tâm Gaussian gần nhất của mesh đã đặt pose, trong hệ cảnh, nên kéo được cả pose lẫn hộp.
 
    - tiếp đất (`r3_foot_contact`, `r3_ground_penetration`, `r3_foot_slip`): mặt đáy cuboid đã gán nhãn ở từng khung là mặt đường của người xa (LiDAR ở 35–66 m quá thưa để fit mặt đường cục bộ như người gần). Bàn chân trụ bám mặt đáy, không xuyên xuống, không trượt, nên mesh không lơ lửng. Khung bàn chân trụ được nhận ra từ dáng đi lúc khởi tạo (chân cách mặt đáy ≤ 20 cm, chậm hơn 0,65 m/s).
@@ -84,6 +85,7 @@ Hai loss làm mượt tính trên vị trí khớp trong hệ cảnh (hộp ∘ 
 | `r3_lidar_fit` (người xa, 4 khung mỗi bước) | 0,05 | pose và Gaussian người xa, quỹ đạo hộp |
 | `r3_gait_prior` (người xa, mọi frame) | 0,05 | pose người xa |
 | `r3_pose_accel` (người xa, mọi frame liền kề) | 0,1 | pose người xa |
+| `r3_shape_anchor` (người xa, lệch quá 3 cm) | 0,05 | Gaussian người xa |
 
 Loss RGB và LiDAR của SplatAD đi tới mọi nhóm: Gaussian nền và xe, Gaussian và pose SMPL của người gần lẫn người xa, quỹ đạo hộp. Tiếp đất áp cho người gần ở frame có mặt đường LiDAR và cho người xa trên đáy cuboid. `tests/test_r3.py::test_r3_gradients_reach_meshes_poses_and_box` kiểm tra ma trận này.
 

@@ -239,7 +239,7 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
         deform_seed_path=None, deform_seed_digest="", deform_seed_min_points=64, init_scale=0.2,
         keypoints_path=None, keypoints_digest="", keypoint_min_score=0.3, keypoint_weight=0.05,
         lidar_fit_weight=0.05, lidar_fit_frames=4, gait_phase_steps=24, gait_library=library, far_ground=True,
-        gait_prior_weight=0.05, pose_accel_weight=0.1, occluder_margin_m=0.5)
+        gait_prior_weight=0.05, pose_accel_weight=0.1, shape_anchor_weight=0.05, occluder_margin_m=0.5)
     if seeds is not None:
         monkeypatch.setattr(module.PedestrianModel, "deform_seeds", lambda self: seeds)
     if evidence is not None:
@@ -427,6 +427,7 @@ def gradient_matrix(module, monkeypatch):
     with torch.no_grad():
         walker.translation[5] += torch.tensor([0.02, -0.03, -0.06])  # and a far foot below its floor
         walker.body[5, 3] = torch.tensor(about(12, "y"))  # and one far knee twisted off its gait
+        walker.means[0] += torch.tensor([0.0, 0.08, 0.0])  # and a far Gaussian drifted off its vertex
     groups = {
         "Gaussian nền/xe": [bank[name] for name in ("means", "quats", "scales", "opacities", "features_dc")],
         "Gaussian SMPL": [person.means, person.quats, person.scales, person.opacities, person.features_dc],
@@ -481,6 +482,8 @@ def test_r3_gradients_reach_meshes_poses_and_box(pedestrian_model_class, monkeyp
     assert rows["r3_knn"] == rows["r3_max_scale"] == {"Gaussian SMPL", "Gaussian người xa"}
     # The gait prior and the acceleration term only hold the far pose to its gait.
     assert rows["r3_gait_prior"] == rows["r3_pose_accel"] == {"Pose người xa"}
+    # The shape anchor only holds the far walker's canonical Gaussians to their SMPL vertices.
+    assert rows["r3_shape_anchor"] == {"Gaussian người xa"}
     assert "r3_out_of_bound" not in rows
 
 
@@ -755,7 +758,7 @@ def test_r3_far_terms_fall_when_adam_steps_the_param_groups(pedestrian_model_cla
         optimizer.step()
     end = {key: float(value.detach()) for key, value in model.far_losses().items()}
     print("far terms before/after 300 Adam steps:", {k: (round(start[k], 4), round(end[k], 4)) for k in start})
-    assert set(start) == {"r3_keypoint", "r3_lidar_fit", "r3_gait_prior", "r3_pose_accel"}
+    assert set(start) == {"r3_keypoint", "r3_lidar_fit", "r3_gait_prior", "r3_pose_accel", "r3_shape_anchor"}
     assert end["r3_keypoint"] < start["r3_keypoint"] and end["r3_lidar_fit"] < start["r3_lidar_fit"]
     # Fitting the keypoints moved the pose only a little away from its gait.
     assert end["r3_gait_prior"] < 0.01 and end["r3_pose_accel"] < 0.01
@@ -873,6 +876,22 @@ def test_far_walker_without_evidence_still_keeps_to_its_gait(pedestrian_model_cl
     with torch.no_grad():
         walker.body[5, 3] = torch.tensor(about(30, "x"))
     losses = model.far_losses()
-    assert set(losses) == {"r3_gait_prior", "r3_pose_accel"}
+    assert set(losses) == {"r3_gait_prior", "r3_pose_accel", "r3_shape_anchor"}
     sum(losses.values()).backward()
     assert walker.body.grad[5, 3].abs().sum() > 0
+
+
+def test_far_gaussians_may_settle_a_few_centimetres_but_not_wander():
+    times = torch.arange(15, dtype=torch.float32) / 10
+    walker, *_ = posed_far_walker(times)
+    fit = FarFit(walker, [], [], torch.eye(4), 0.0, times.tolist(), 1.75)
+    with torch.no_grad():
+        walker.means[:] = walker.vertices + torch.tensor([0.02, 0.0, 0.0])
+    assert float(fit.shape_anchor_loss(walker).detach()) == 0.0  # within 3 cm: free
+    with torch.no_grad():
+        walker.means[4] = walker.vertices[4] + torch.tensor([0.0, 0.0, 0.3])  # a knee Gaussian on the chest
+    loss = fit.shape_anchor_loss(walker)
+    assert loss > 0
+    loss.backward()
+    grad = walker.means.grad
+    assert grad[4, 2] > 0 and grad[[i for i in range(len(grad)) if i != 4]].abs().sum() == 0

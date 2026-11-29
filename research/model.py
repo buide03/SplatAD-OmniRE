@@ -75,6 +75,8 @@ class PedestrianModelConfig(SplatADModelConfig):
     """Far walkers: Geman-McClure of each joint's angle from its fitted gait pose, stronger where unseen."""
     pose_accel_weight: float = 0.1
     """Far walkers: rotation acceleration (rad) away from the gait over consecutive frames, whole sequence."""
+    shape_anchor_weight: float = 0.05
+    """Far walkers: Huber of each Gaussian's canonical drift (m) from its SMPL vertex beyond 3 cm."""
     occluder_margin_m: float = 0.5
     """An actor whose box centre is this much closer to the camera can hide a far walker's keypoints."""
     gait_phase_steps: int = 24
@@ -486,9 +488,12 @@ class PedestrianModel(SplatADModel):
                 terms["gait_prior"].append(fit.gait_prior_loss(person))
             if getattr(cfg, "pose_accel_weight", 0.0):
                 terms["pose_accel"].append(fit.pose_accel_loss(person))
+            if getattr(cfg, "shape_anchor_weight", 0.0):
+                terms["shape_anchor"].append(fit.shape_anchor_loss(person))
         weights = {"keypoint": cfg.keypoint_weight, "lidar_fit": cfg.lidar_fit_weight,
                    "gait_prior": getattr(cfg, "gait_prior_weight", 0.0),
-                   "pose_accel": getattr(cfg, "pose_accel_weight", 0.0)}
+                   "pose_accel": getattr(cfg, "pose_accel_weight", 0.0),
+                   "shape_anchor": getattr(cfg, "shape_anchor_weight", 0.0)}
         losses = {}
         for name, values in terms.items():
             values = [v for v in values if v is not None]
