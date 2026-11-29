@@ -9,11 +9,25 @@ Photometric gradients cannot move a leg of a 30-90 px person several pixels, so 
   posed Gaussian centres of that frame, both in the scene frame, so the term also reaches the box.
 
 Both use the Geman-McClure penalty r^2 / (r^2 + sigma^2): quadratic near the answer, bounded for
-outliers such as a swapped left/right keypoint or a return from an occluder. Before training, the
-gait phase is chosen from a grid to minimise the same two terms.
+outliers such as a return from an occluder. ViTPose often swaps the left and right limbs of a person
+this small, so each arm and each leg pair is scored by whichever side assignment fits better. A
+keypoint that falls inside the projected box of a closer actor (another pedestrian, a car) is
+dropped: there ViTPose sees the occluder, or the wrong person, with full confidence.
+
+Before training, the cadence (around the walk-ratio stride of research.gait), the starting phase and
+a slow piecewise-linear phase drift are chosen to minimise the same two terms. During training two
+more terms keep the per-frame poses on that gait:
+
+* gait prior: Geman-McClure of each joint's angle from its gait pose, three times stronger for
+  joints no keypoint observes and for frames without a visible keypoint (occluded, out of view);
+* pose acceleration: second difference over consecutive frames of each joint's rotation away from
+  the gait, on the whole sequence at every step, so one frame cannot twist alone.
 """
+import math
+
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .gait import gait_poses, local_mesh
 
@@ -24,6 +38,18 @@ KEYPOINT_SIGMA = 0.1  # In box heights.
 LIDAR_SIGMA_M = 0.1
 FLOOR_MARGIN_M = 0.05  # Returns this close to the box floor are road.
 MATCH_S = 0.06  # A keypoint or sweep belongs to the pose closer than this in time.
+# Left/right swap of the 12 keypoints above, and the two groups scored on their own (arms, legs).
+SWAP = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10)
+LIMB_GROUPS = ((0, 1, 2, 3, 4, 5), (6, 7, 8, 9, 10, 11))
+PRIOR_SIGMA_RAD = 0.3
+UNSEEN_WEIGHT = 3.0  # Gait prior weight for joints no keypoint observes and frames with no visible keypoint.
+CADENCE_SCALES = (0.8, 0.9, 1.0, 1.12, 1.25)
+CADENCE_PRIOR = 1.0  # Search cost per squared log of the cadence scale.
+WARP_KNOT_S = 2.0
+WARP_STEPS = (0.15, 0.075)
+WARP_LIMIT = 0.35  # Cycles of drift at a knot.
+WARP_PRIOR = 0.5  # Search cost per squared cycle of drift.
+WARP_MIN_KEYPOINTS = 8
 
 
 def gmof(squared, sigma):
@@ -36,13 +62,46 @@ def match(times, query):
     return index, (times[index] - query).abs() <= MATCH_S
 
 
+def inside(xy, boxes):
+    """Whether each point [K, 2] lies in any of ``boxes`` (x1, y1, x2, y2)."""
+    hit = torch.zeros(len(xy), dtype=torch.bool)
+    for x1, y1, x2, y2 in boxes:
+        hit |= (xy[:, 0] >= x1) & (xy[:, 0] <= x2) & (xy[:, 1] >= y1) & (xy[:, 1] <= y2)
+    return hit
+
+
+def quat_mul(a, b):
+    aw, ax, ay, az = a.unbind(-1)
+    bw, bx, by, bz = b.unbind(-1)
+    return torch.stack((aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+                        aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw), dim=-1)
+
+
+def rotation_vector(q):
+    """Axis-angle vectors [..., 3] of unit quaternions [..., 4], with a gradient at zero rotation."""
+    q = F.normalize(q, dim=-1)
+    q = torch.where(q[..., :1] < 0, -q, q)
+    sine = q[..., 1:].norm(dim=-1, keepdim=True)
+    angle = 2 * torch.atan2(sine, q[..., :1])
+    # angle / sin(angle / 2) -> 2 as the rotation vanishes.
+    factor = torch.where(sine > 1e-6, angle / sine.clamp_min(1e-6), torch.full_like(sine, 2.0))
+    return q[..., 1:] * factor
+
+
+def relative(q, reference):
+    """Rotation from ``reference`` to ``q`` (both unit quaternions)."""
+    conjugate = reference * reference.new_tensor([1.0, -1.0, -1.0, -1.0])
+    return quat_mul(conjugate, q)
+
+
 class FarFit(nn.Module):
     """Keypoint and LiDAR targets of one far walker, as non-persistent buffers that follow the model."""
 
     def __init__(self, person, keypoints, sweeps, scene_from_world, time_offset, lidar_times, height,
-                 min_score=0.3):
+                 min_score=0.3, occluders=None):
         super().__init__()
         times = person.times
+        self.occluded_keypoints = 0
         self.register_buffer("scene_rotation", scene_from_world[:3, :3].float().clone(), persistent=False)
         self.register_buffer("scene_origin", scene_from_world[:3, 3].float().clone(), persistent=False)
         smpl = torch.tensor([j for _, j in COCO_TO_SMPL])
@@ -51,10 +110,15 @@ class FarFit(nn.Module):
         if keypoints:
             stamps = torch.tensor([r["timestamp_s"] - time_offset for r in keypoints], dtype=times.dtype)
             index, ok = match(times, stamps)
-            for row, i, good in zip(keypoints, index.tolist(), ok.tolist(), strict=True):
+            hidden_by = occluders or [[]] * len(keypoints)
+            for row, i, good, boxes in zip(keypoints, index.tolist(), ok.tolist(), hidden_by, strict=True):
                 xy = torch.tensor(row["keypoints_xy"], dtype=torch.float32)[[c for c, _ in COCO_TO_SMPL]]
                 score = torch.tensor(row["scores"], dtype=torch.float32)[[c for c, _ in COCO_TO_SMPL]]
                 weight = torch.where(score >= min_score, score, torch.zeros_like(score))
+                if boxes:
+                    hidden = inside(xy, boxes) & (weight > 0)
+                    self.occluded_keypoints += int(hidden.sum())
+                    weight = torch.where(hidden, torch.zeros_like(weight), weight)
                 if good and weight.sum() > 0:
                     lens = row["intrinsics"]
                     x1, y1, x2, y2 = row["bbox_xyxy"]
@@ -88,6 +152,17 @@ class FarFit(nn.Module):
         self.register_buffer("lidar_owner", torch.cat(owners) if owners else torch.zeros(0, dtype=torch.long),
                              persistent=False)
 
+        # Gait prior weights [T, 23]: joints and frames without keypoint evidence lean on the gait.
+        seen = torch.zeros(len(times), dtype=torch.bool)
+        seen[self.kp_index] = True
+        observed = torch.full((23,), UNSEEN_WEIGHT)
+        observed[[j - 1 for _, j in COCO_TO_SMPL]] = 1.0
+        frames = torch.where(seen, 1.0, UNSEEN_WEIGHT)
+        self.register_buffer("prior_weight", frames[:, None] * observed / UNSEEN_WEIGHT, persistent=False)
+        steady = ((person.frame_ids[1:] - person.frame_ids[:-1] == 1)
+                  & (times[1:] - times[:-1] <= 0.2) & (times[1:] > times[:-1]))
+        self.register_buffer("accel_ok", steady[:-1] & steady[1:], persistent=False)
+
     @property
     def keypoint_observations(self):
         return len(self.kp_index)
@@ -105,13 +180,44 @@ class FarFit(nn.Module):
         pixel = local[..., :2] / depth.clamp_min(0.5)[..., None] * self.kp_focal[:, None] + self.kp_centre[:, None]
         return pixel, depth > 0.5
 
+    def keypoint_terms(self, person):
+        """Weighted penalties [N, 2] of the arm and leg groups, each with its better left/right
+        assignment, and their weights [N, 2]."""
+        pixel, front = self.project(person)
+        scale = self.kp_scale[:, None].square()
+        swap = list(SWAP)
+        direct = gmof((pixel - self.kp_xy).square().sum(-1) / scale, KEYPOINT_SIGMA) * self.kp_weight * front
+        mirror = (gmof((pixel[:, swap] - self.kp_xy).square().sum(-1) / scale, KEYPOINT_SIGMA)
+                  * self.kp_weight * front[:, swap])
+        terms, weights = [], []
+        for group in LIMB_GROUPS:
+            group = list(group)
+            terms.append(torch.minimum(direct[:, group].sum(-1), mirror[:, group].sum(-1)))
+            weights.append((self.kp_weight * front)[:, group].sum(-1))
+        return torch.stack(terms, -1), torch.stack(weights, -1)
+
     def keypoint_loss(self, person):
         if not self.keypoint_observations:
             return None
-        pixel, front = self.project(person)
-        squared = (pixel - self.kp_xy).square().sum(-1) / self.kp_scale[:, None].square()
-        weight = self.kp_weight * front
-        return (gmof(squared, KEYPOINT_SIGMA) * weight).sum() / weight.sum().clamp_min(1e-6)
+        terms, weights = self.keypoint_terms(person)
+        return terms.sum() / weights.sum().clamp_min(1e-6)
+
+    def gait_prior_loss(self, person):
+        """Geman-McClure of each joint's angle from its gait pose, weighted by missing evidence."""
+        squared = rotation_vector(relative(person.body, person.initial_body)).square().sum(-1)
+        weight = self.prior_weight.to(squared)
+        return (gmof(squared, PRIOR_SIGMA_RAD) * weight).sum() / weight.sum()
+
+    def pose_accel_loss(self, person):
+        """Mean second difference of every joint's rotation away from the gait, over consecutive frames."""
+        if not bool(self.accel_ok.any()):
+            return None
+        rotations = torch.cat((person.root[:, None], person.body), dim=1)
+        reference = torch.cat((person.initial_root[:, None], person.initial_body), dim=1)
+        offset = rotation_vector(relative(rotations, reference))
+        accel = offset[:-2] - 2 * offset[1:-1] + offset[2:]
+        # Charbonnier: the norm, smooth at zero.
+        return ((accel.square().sum(-1) + 1e-6).sqrt() - 1e-3)[self.accel_ok].mean()
 
     def lidar_loss(self, person, frames=None):
         """Mean penalty of the returns of ``frames`` random sweeps (all when None) to the posed Gaussians."""
@@ -137,9 +243,17 @@ class FarFit(nn.Module):
     @torch.no_grad()
     def summary(self, person):
         result = {"keypoint_observations": self.keypoint_observations, "lidar_frames": self.lidar_frames}
+        if self.occluded_keypoints:
+            result["keypoints_occluded"] = self.occluded_keypoints
         if self.keypoint_observations:
             pixel, front = self.project(person)
-            error = (pixel - self.kp_xy).norm(dim=-1)[(self.kp_weight > 0) & front]
+            mirror = (pixel[:, list(SWAP)] - self.kp_xy).norm(dim=-1)
+            error = (pixel - self.kp_xy).norm(dim=-1)
+            for group in LIMB_GROUPS:
+                group = list(group)
+                flip = mirror[:, group].mean(-1) < error[:, group].mean(-1)
+                error[:, group] = torch.where(flip[:, None], mirror[:, group], error[:, group])
+            error = error[(self.kp_weight > 0) & front]
             result["keypoint_error_px"] = round(float(error.median()), 2) if len(error) else None
         if self.lidar_frames:
             result["lidar_fit"] = round(float(self.lidar_loss(person)), 4)
@@ -152,17 +266,47 @@ class FarFit(nn.Module):
 
 
 @torch.no_grad()
-def choose_phase(person, fit, cycle, times, rotations, centers, height, steps):
-    """Pose ``person`` at the grid phase that best explains its keypoints and LiDAR; return what was decided."""
-    best = None
-    for k in range(steps if fit.keypoint_observations or fit.lidar_frames else 1):
-        root, body, shift, decided = gait_poses(cycle, person, times, rotations, centers, height, phase=k / steps)
+def choose_phase(person, fit, cycle, times, rotations, centers, height, steps, cadences=CADENCE_SCALES,
+                 warp=True):
+    """Pose ``person`` with the cadence, phase and phase drift that best explain its keypoints and LiDAR.
+
+    A grid of cadence scales x phases comes first; each cadence pays CADENCE_PRIOR * log(scale)^2 so
+    evidence has to earn a departure from the walk-ratio cadence. With enough keypoints, offsets at
+    knots every WARP_KNOT_S seconds then follow a slowly changing pace (coordinate descent, each
+    offset paying WARP_PRIOR * offset^2). Returns what was decided.
+    """
+    def pose(**options):
+        root, body, shift, decided = gait_poses(cycle, person, times, rotations, centers, height, **options)
         for name, value in (("root", root), ("body", body), ("translation", shift)):
             getattr(person, name).copy_(value)
-        cost = fit.cost(person)
-        if best is None or cost < best[0]:
-            best = (cost, (root, body, shift), decided)
-    cost, poses, decided = best
+        return (root, body, shift), decided
+
+    evidence = fit.keypoint_observations or fit.lidar_frames
+    best = None
+    for scale in cadences if evidence else (1.0,):
+        for k in range(steps if evidence else 1):
+            poses, decided = pose(phase=k / steps, cadence_scale=scale)
+            cost = fit.cost(person) + CADENCE_PRIOR * math.log(scale) ** 2
+            if best is None or cost < best[0]:
+                best = (cost, poses, decided, {"phase": k / steps, "cadence_scale": scale})
+    span = float(times[-1] - times[0])
+    if warp and fit.keypoint_observations >= WARP_MIN_KEYPOINTS and span > WARP_KNOT_S:
+        _, _, decided, options = best
+        options = {**options, "hip_scale": decided["gait_hip_scale"]}
+        knots = torch.linspace(float(times[0]), float(times[-1]), math.ceil(span / WARP_KNOT_S) + 1)
+        offsets = torch.zeros(len(knots))
+        for step in WARP_STEPS:
+            for knot in range(len(knots)):
+                for change in (-step, step):
+                    trial = offsets.clone()
+                    trial[knot] = (trial[knot] + change).clamp(-WARP_LIMIT, WARP_LIMIT)
+                    poses, decided = pose(**options, warp=(knots, trial))
+                    total = (fit.cost(person) + CADENCE_PRIOR * math.log(options["cadence_scale"]) ** 2
+                             + WARP_PRIOR * float(trial.square().sum()))
+                    if total < best[0]:
+                        offsets = trial
+                        best = (total, poses, decided, {**options, "warp": (knots, trial)})
+    cost, poses, decided, _ = best
     for name, value in zip(("root", "body", "translation"), poses, strict=True):
         getattr(person, name).copy_(value)
         getattr(person, f"initial_{name}").copy_(value)

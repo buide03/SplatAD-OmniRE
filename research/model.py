@@ -22,6 +22,23 @@ SMPL_REGULARIZERS = ("trans_smooth", "joint_smooth", "local_offset", "knn", "max
 CONTACT_WEIGHTS = {"foot_contact": "contact_weight", "ground_penetration": "contact_weight", "foot_slip": "slip_weight"}
 
 
+def keypoint_silhouettes(keypoints, min_score, pad=0.1, minimum=6):
+    """Image extent (x1, y1, x2, y2) of each observation's confident keypoints, padded by ``pad`` of the
+    observation's box height, keyed by (uuid, camera, timestamp); observations with fewer than
+    ``minimum`` confident keypoints are left out."""
+    found = {}
+    for uuid, rows in keypoints.items():
+        for row in rows:
+            points = [xy for xy, score in zip(row["keypoints_xy"], row["scores"], strict=True) if score >= min_score]
+            if len(points) < minimum:
+                continue
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            margin = pad * (row["bbox_xyxy"][3] - row["bbox_xyxy"][1])
+            found[(uuid, row.get("camera"), round(float(row["timestamp_s"]), 3))] = (
+                min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
+    return found
+
+
 @dataclass
 class PedestrianModelConfig(SplatADModelConfig):
     _target: Type = field(default_factory=lambda: PedestrianModel)
@@ -54,6 +71,12 @@ class PedestrianModelConfig(SplatADModelConfig):
     """Far walkers: Geman-McClure penalty of each frame's LiDAR returns to the posed Gaussians (meters)."""
     lidar_fit_frames: int = 4
     """Sweeps per far walker drawn at each step for the LiDAR term."""
+    gait_prior_weight: float = 0.05
+    """Far walkers: Geman-McClure of each joint's angle from its fitted gait pose, stronger where unseen."""
+    pose_accel_weight: float = 0.1
+    """Far walkers: rotation acceleration (rad) away from the gait over consecutive frames, whole sequence."""
+    occluder_margin_m: float = 0.5
+    """An actor whose box centre is this much closer to the camera can hide a far walker's keypoints."""
     gait_phase_steps: int = 24
     """Grid of starting gait phases searched against the keypoints and LiDAR before training."""
     gait_library: Path | None = None
@@ -278,6 +301,7 @@ class PedestrianModel(SplatADModel):
         cycle = self.gait_cycle(trajectories)
         seeds = self.deform_seeds()
         keypoints, sweeps, lidar_times = self.far_evidence()
+        silhouettes = keypoint_silhouettes(keypoints, cfg.keypoint_min_score)
         all_times = self.dynamic_actors.unique_timestamps
         _, present = self.dynamic_actors.get_boxes2world(all_times, flatten=False)
         present = present.reshape(len(all_times), -1)
@@ -314,8 +338,10 @@ class PedestrianModel(SplatADModel):
                 person = SMPLTrack(track, body, torch.eye(4), 0.0, feature_dim=cfg.feature_dim,
                                    opacity=cfg.smpl_init_opacity, optimize=True)
             person.anchor_to(box_at)
-            fit = FarFit(person, keypoints.get(uuid, []), sweeps.get(uuid, []), metadata["scene_from_world"],
-                         float(metadata["scene_time_offset"]), lidar_times, height, cfg.keypoint_min_score)
+            rows = keypoints.get(uuid, [])
+            fit = FarFit(person, rows, sweeps.get(uuid, []), metadata["scene_from_world"],
+                         float(metadata["scene_time_offset"]), lidar_times, height, cfg.keypoint_min_score,
+                         occluders=self.occluder_boxes(rows, index, silhouettes))
             decided = choose_phase(person, fit, cycle, times, rotations, centers, height, cfg.gait_phase_steps)
             person.exact_velocity = True
             if cfg.far_ground:
@@ -340,6 +366,58 @@ class PedestrianModel(SplatADModel):
             self.people.append(person)
             moved.append(index)
         return moved
+
+    @torch.no_grad()
+    def occluder_boxes(self, rows, index, silhouettes=None):
+        """For each keypoint observation of actor ``index``, the image boxes (x1, y1, x2, y2) of actors
+        whose cuboid centre is at least ``occluder_margin_m`` closer to that camera and overlap it.
+
+        A cuboid projects much wider than the person in it, so an occluder that has its own keypoints
+        in the same image is covered by their extent (``silhouettes``) instead of its whole box.
+        """
+        silhouettes = silhouettes or {}
+        uuids = [t["uuid"] for t in self.kwargs["metadata"]["trajectories"]]
+        if not rows:
+            return []
+        metadata = self.kwargs["metadata"]
+        offset = float(metadata["scene_time_offset"])
+        scene_from_world = torch.as_tensor(metadata["scene_from_world"], dtype=torch.float32)
+        rotation, origin = scene_from_world[:3, :3], scene_from_world[:3, 3]
+        times = torch.tensor([row["timestamp_s"] - offset for row in rows], dtype=torch.float32)
+        boxes, present = self.dynamic_actors.get_boxes2world(times, flatten=False)
+        boxes = boxes.detach().float().reshape(len(times), -1, 4, 4)
+        present = present.reshape(len(times), -1)
+        sizes = self.dynamic_actors.actor_sizes.detach().float()
+        signs = torch.tensor([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)])
+        corners = signs[None] * sizes[:, None]  # [A, 8, 3] in each box frame
+        found = []
+        for t, row in enumerate(rows):
+            scene = corners @ boxes[t, :, :3, :3].transpose(-1, -2) + boxes[t, :, None, :3, 3]
+            centre = boxes[t, :, :3, 3]
+            camera_rotation = torch.tensor(row["camera_rotation"], dtype=torch.float32)
+            camera_origin = torch.tensor(row["camera_origin"], dtype=torch.float32)
+            to_camera = lambda points: ((points - origin) @ rotation - camera_origin) @ camera_rotation
+            local, middle = to_camera(scene), to_camera(centre)
+            lens = row["intrinsics"]
+            focal = torch.tensor([lens["fx"], lens["fy"]])
+            principal = torch.tensor([lens["cx"], lens["cy"]])
+            pixel = local[..., :2] / local[..., 2:].clamp_min(0.5) * focal + principal
+            x1, y1, x2, y2 = row["bbox_xyxy"]
+            own = float(middle[index, 2])
+            hiding = []
+            for other in range(len(sizes)):
+                if other == index or not bool(present[t, other]) or not bool((local[other, :, 2] > 0.5).all()):
+                    continue
+                if float(middle[other, 2]) > own - self.config.occluder_margin_m:
+                    continue
+                low, high = pixel[other].amin(0).tolist(), pixel[other].amax(0).tolist()
+                key = (uuids[other], row.get("camera"), round(float(row["timestamp_s"]), 3))
+                if key in silhouettes:
+                    low, high = silhouettes[key][:2], silhouettes[key][2:]
+                if low[0] < x2 and high[0] > x1 and low[1] < y2 and high[1] > y1:
+                    hiding.append((*low, *high))
+            found.append(hiding)
+        return found
 
     def scene_gaussians(self, time):
         gaussians = super().scene_gaussians(time)
@@ -393,21 +471,28 @@ class PedestrianModel(SplatADModel):
         return losses
 
     def far_losses(self):
-        """Keypoint and LiDAR terms of the far walkers, each averaged over the walkers that have it."""
+        """Keypoint, LiDAR, gait-prior and pose-acceleration terms of the far walkers, each averaged over
+        the walkers that have it."""
         cfg = self.config
-        keypoint, lidar = [], []
+        terms = defaultdict(list)
         for slot, fit in self.far_fits.items():
             person = self.people[int(slot)]
             if cfg.keypoint_weight:
-                keypoint.append(fit.keypoint_loss(person))
+                terms["keypoint"].append(fit.keypoint_loss(person))
             if cfg.lidar_fit_weight:
-                lidar.append(fit.lidar_loss(person, cfg.lidar_fit_frames))
+                terms["lidar_fit"].append(fit.lidar_loss(person, cfg.lidar_fit_frames))
+            if getattr(cfg, "gait_prior_weight", 0.0):
+                terms["gait_prior"].append(fit.gait_prior_loss(person))
+            if getattr(cfg, "pose_accel_weight", 0.0):
+                terms["pose_accel"].append(fit.pose_accel_loss(person))
+        weights = {"keypoint": cfg.keypoint_weight, "lidar_fit": cfg.lidar_fit_weight,
+                   "gait_prior": getattr(cfg, "gait_prior_weight", 0.0),
+                   "pose_accel": getattr(cfg, "pose_accel_weight", 0.0)}
         losses = {}
-        keypoint, lidar = [v for v in keypoint if v is not None], [v for v in lidar if v is not None]
-        if keypoint:
-            losses["r3_keypoint"] = torch.stack(keypoint).mean() * cfg.keypoint_weight
-        if lidar:
-            losses["r3_lidar_fit"] = torch.stack(lidar).mean() * cfg.lidar_fit_weight
+        for name, values in terms.items():
+            values = [v for v in values if v is not None]
+            if values:
+                losses[f"r3_{name}"] = torch.stack(values).mean() * weights[name]
         return losses
 
     def get_param_groups(self):

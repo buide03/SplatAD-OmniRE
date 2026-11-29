@@ -238,7 +238,8 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
         smpl_follow_box=True, smpl_min_frames=5, smpl_min_box_px=80.0, local_offset_weight=0.01,
         deform_seed_path=None, deform_seed_digest="", deform_seed_min_points=64, init_scale=0.2,
         keypoints_path=None, keypoints_digest="", keypoint_min_score=0.3, keypoint_weight=0.05,
-        lidar_fit_weight=0.05, lidar_fit_frames=4, gait_phase_steps=24, gait_library=library, far_ground=True)
+        lidar_fit_weight=0.05, lidar_fit_frames=4, gait_phase_steps=24, gait_library=library, far_ground=True,
+        gait_prior_weight=0.05, pose_accel_weight=0.1, occluder_margin_m=0.5)
     if seeds is not None:
         monkeypatch.setattr(module.PedestrianModel, "deform_seeds", lambda self: seeds)
     if evidence is not None:
@@ -425,6 +426,7 @@ def gradient_matrix(module, monkeypatch):
     walker = model.people[1]
     with torch.no_grad():
         walker.translation[5] += torch.tensor([0.02, -0.03, -0.06])  # and a far foot below its floor
+        walker.body[5, 3] = torch.tensor(about(12, "y"))  # and one far knee twisted off its gait
     groups = {
         "Gaussian nền/xe": [bank[name] for name in ("means", "quats", "scales", "opacities", "features_dc")],
         "Gaussian SMPL": [person.means, person.quats, person.scales, person.opacities, person.features_dc],
@@ -477,6 +479,8 @@ def test_r3_gradients_reach_meshes_poses_and_box(pedestrian_model_class, monkeyp
     assert rows["r3_keypoint"] == {"Pose người xa", "Quỹ đạo hộp"}
     assert rows["r3_lidar_fit"] == {"Pose người xa", "Gaussian người xa", "Quỹ đạo hộp"}
     assert rows["r3_knn"] == rows["r3_max_scale"] == {"Gaussian SMPL", "Gaussian người xa"}
+    # The gait prior and the acceleration term only hold the far pose to its gait.
+    assert rows["r3_gait_prior"] == rows["r3_pose_accel"] == {"Pose người xa"}
     assert "r3_out_of_bound" not in rows
 
 
@@ -751,6 +755,112 @@ def test_r3_far_terms_fall_when_adam_steps_the_param_groups(pedestrian_model_cla
         optimizer.step()
     end = {key: float(value.detach()) for key, value in model.far_losses().items()}
     print("far terms before/after 300 Adam steps:", {k: (round(start[k], 4), round(end[k], 4)) for k in start})
-    assert set(start) == {"r3_keypoint", "r3_lidar_fit"}
+    assert set(start) == {"r3_keypoint", "r3_lidar_fit", "r3_gait_prior", "r3_pose_accel"}
     assert end["r3_keypoint"] < start["r3_keypoint"] and end["r3_lidar_fit"] < start["r3_lidar_fit"]
+    # Fitting the keypoints moved the pose only a little away from its gait.
+    assert end["r3_gait_prior"] < 0.01 and end["r3_pose_accel"] < 0.01
     assert not torch.equal(before[0], walker.body) and not torch.equal(before[1], walker.translation)
+
+
+def posed_far_walker(times, **options):
+    """A far walker posed by the donor gait with ``options``, its box reader, and the cycle."""
+    from research.gait import gait_poses
+    cycle = walking_donor_cycle()
+    walker, box_at = far_walker(times)
+    rotations, centers = box_at(times)
+    root, body, shift, decided = gait_poses(cycle, walker, times, rotations, centers, 1.75, **options)
+    with torch.no_grad():
+        walker.root.copy_(root), walker.body.copy_(body), walker.translation.copy_(shift)
+    return walker, box_at, cycle, decided
+
+
+def test_slow_walkers_take_shorter_quicker_steps():
+    """Stride follows the donors' walk ratio: their own stride at their speed, shorter when slower."""
+    from research.gait import walk_stride
+    cycle = {"stride_per_height": 0.8, "period_s": 1.0}  # 1.4 m strides at 1.4 m/s for 1.75 m
+    assert walk_stride(cycle, 1.75, 1.4) == pytest.approx(1.4)
+    slow = walk_stride(cycle, 1.75, 0.9)
+    assert slow == pytest.approx((0.9 * 0.8 * 1.75) ** 0.5) and slow < 1.4
+    assert 0.9 / slow > 0.9 / 1.4  # a quicker cadence than the fixed-ratio stride would give
+    assert walk_stride(cycle, 1.9, 1.4) > walk_stride(cycle, 1.6, 1.4)
+
+
+def test_far_fit_recovers_cadence_and_phase_from_keypoints():
+    times = torch.arange(30, dtype=torch.float32) / 10
+    walker, box_at, cycle, truth = posed_far_walker(times, phase=0.4, cadence_scale=1.25)
+    rows, sweeps = evidence_from(walker, times)
+    fit = FarFit(walker, rows, sweeps, torch.eye(4), 0.0, times.tolist(), 1.75)
+    decided = choose_phase(walker, fit, cycle, times, *box_at(times), 1.75, steps=20, warp=False)
+    assert decided["gait_cadence_scale"] == pytest.approx(1.25)
+    assert decided["gait_cadence_hz"] == pytest.approx(truth["gait_cadence_hz"], abs=1e-3)
+    assert decided["keypoint_error_px"] == pytest.approx(0, abs=0.5)
+
+
+def test_far_fit_follows_a_slowly_drifting_pace():
+    """A walker that falls a quarter cycle behind over 4 s is matched far better once the phase may drift."""
+    times = torch.arange(41, dtype=torch.float32) / 10
+    knots = torch.tensor([0.0, 2.0, 4.0])
+    walker, box_at, cycle, _ = posed_far_walker(times, warp=(knots, torch.tensor([0.0, 0.0, -0.25])))
+    rows, sweeps = evidence_from(walker, times)
+    errors = {}
+    for warp in (False, True):
+        fit = FarFit(walker, rows, sweeps, torch.eye(4), 0.0, times.tolist(), 1.75)
+        errors[warp] = choose_phase(walker, fit, cycle, times, *box_at(times), 1.75, steps=24, warp=warp)
+    assert errors[True]["gait_warp_max"] > 0.1
+    assert errors[True]["gait_phase_cost"] < errors[False]["gait_phase_cost"]
+    assert errors[True]["keypoint_error_px"] < 0.5 * errors[False]["keypoint_error_px"]
+
+
+def test_keypoints_swapped_left_right_cost_the_same():
+    times = torch.arange(15, dtype=torch.float32) / 10
+    walker, *_ = posed_far_walker(times, phase=0.3)
+    with torch.no_grad():
+        walker.body[:, 3] = torch.tensor(about(25, "y"))  # off the evidence, so the loss is not zero
+    rows, sweeps = evidence_from(walker, times)
+    with torch.no_grad():
+        walker.body[:, 3] = torch.tensor(IDENTITY, dtype=torch.float32)
+    swapped = json.loads(json.dumps(rows))
+    for row in swapped:
+        for left, right in ((5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16)):
+            row["keypoints_xy"][left], row["keypoints_xy"][right] = row["keypoints_xy"][right], row["keypoints_xy"][left]
+    direct = FarFit(walker, rows, [], torch.eye(4), 0.0, times.tolist(), 1.75).keypoint_loss(walker)
+    mirror = FarFit(walker, swapped, [], torch.eye(4), 0.0, times.tolist(), 1.75).keypoint_loss(walker)
+    assert float(direct.detach()) > 0
+    torch.testing.assert_close(direct, mirror)
+
+
+def test_keypoints_behind_a_closer_actor_are_dropped(pedestrian_model_class, monkeypatch):
+    """A camera at y = -10 looks along +y. At t = 0.5 s every box is at x = 2 m, so the walker is seen
+    at x = 1160 px; the car is moved 5 m closer and 1 m left, across the walker's image."""
+    camera = side_camera((0.0, -10.0, 0.0))
+    row = {"timestamp_s": 0.5, "keypoints_xy": [[1160.0, 540.0]] * 17, "scores": [0.0] * 5 + [0.9] * 12,
+           "bbox_xyxy": [1100.0, 440.0, 1220.0, 640.0], **camera}
+    model = build_model(pedestrian_model_class, monkeypatch, "R3")
+    with torch.no_grad():
+        model.dynamic_actors.offset[:, 0, :2] = torch.tensor([-1.0, -5.0])  # the car, 5 m closer
+        model.dynamic_actors.offset[:, 3, 1] = 5.0  # the idle pedestrian, behind the walker
+    hidden = model.occluder_boxes([row], 2)
+    assert len(hidden) == 1 and len(hidden[0]) == 1  # only the car; the idle one is farther away
+    x1, y1, x2, y2 = hidden[0][0]
+    assert x1 < 1160 < x2 and y1 < 540 < y2
+    walker = model.people[1]
+    fit = FarFit(walker, [row], [], torch.eye(4), 0.0, [i / 10 for i in range(11)], 1.0, occluders=hidden)
+    assert fit.keypoint_observations == 0 and fit.occluded_keypoints == 12
+    assert fit.summary(walker)["keypoints_occluded"] == 12
+    # Unseen frames lean on the gait three times harder than frames with keypoints.
+    open_fit = FarFit(walker, [row], [], torch.eye(4), 0.0, [i / 10 for i in range(11)], 1.0)
+    assert float(open_fit.prior_weight[5, 0]) < float(fit.prior_weight[5, 0])
+
+
+def test_one_twisted_frame_is_pulled_back_toward_its_neighbours():
+    times = torch.arange(15, dtype=torch.float32) / 10
+    walker, *_ = posed_far_walker(times, phase=0.2)
+    with torch.no_grad():
+        walker.initial_root.copy_(walker.root), walker.initial_body.copy_(walker.body)
+        walker.body[7, 3] = torch.tensor(about(40, "x"))
+    fit = FarFit(walker, [], [], torch.eye(4), 0.0, times.tolist(), 1.75)
+    accel, prior = fit.pose_accel_loss(walker), fit.gait_prior_loss(walker)
+    assert accel > 0 and prior > 0
+    (accel + prior).backward()
+    grad = walker.body.grad
+    assert grad[7, 3].abs().sum() > 0 and grad[:, 3].abs().sum(-1).argmax() == 7

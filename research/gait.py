@@ -6,10 +6,12 @@ gets the skeleton and skinning of SMPL, with the pose initialized from the scene
 
 * each near walker lends the lag of its track whose leg joints repeat best (0.6-1.6 s);
 * the cycles are turned to walk along +x, resampled, aligned in phase and averaged;
-* the phase advances with the distance the far cuboid travels, one cycle per stride (stride per
-  metre of box height from the donors, cadence clamped to 0.5-1.5x theirs), so legs stop when the
-  box stops; research.far_fit picks the starting phase that best explains the walker's 2D
-  keypoints and LiDAR returns;
+* the phase advances with the distance the far cuboid travels, one cycle per stride, so legs stop
+  when the box stops. People shorten their stride when they walk slower: the stride follows the
+  walk ratio of the donors (stride / cadence per metre of height, nearly constant for a person), so
+  stride = sqrt(speed * ratio * height), with the cadence clamped to 0.5-1.5x the donors';
+  research.far_fit then picks the cadence, the starting phase and a slow phase drift that best
+  explain the walker's 2D keypoints and LiDAR returns;
 * the cycle is turned about the box's vertical axis to the walker's own direction, the pelvis is
   centred in the box and the stance foot stands on the box floor;
 * the hip swing is scaled until the stance foot stays put at the box's speed: 4D-Humans and the
@@ -37,7 +39,7 @@ COLOUR_RADIUS_M = 0.15
 HIP_ROWS = (0, 1)  # Body rows of the left/right hip.
 ANKLES = (7, 8)  # SMPL joints of the left/right ankle.
 LEG_SCALES = tuple(0.5 + 0.25 * k for k in range(15))  # 0.5x to 4x the donor hip swing.
-MAX_HIP_SWING_DEG = 35.0  # Hip flexion/extension about its mean stays within a human walk.
+MAX_HIP_SWING_DEG = 25.0  # A walking hip flexes about +30 and extends about -10 degrees: +-20 about its mean.
 STATURE_RANGE_M = (1.45, 1.95)  # Adult statures; a box outside this is more likely loose than the person.
 SHAPE_LIMIT = 3.0  # SMPL shape coefficients are in standard deviations of its training bodies.
 
@@ -304,22 +306,50 @@ def hip_swing_deg(body):
                for row in HIP_ROWS)
 
 
+def walk_stride(cycle, height, speed):
+    """Stride (m) of a walker of ``height`` at ``speed``, from the donors' walk ratio.
+
+    Stride length and cadence both grow with speed while their ratio per metre of height stays
+    nearly constant, so stride = sqrt(speed * ratio * height). At the donors' own speed this is their
+    stride; a slow walker gets shorter, quicker steps instead of slow-motion long ones.
+    """
+    if speed <= 0:
+        return cycle["stride_per_height"] * height
+    ratio = cycle["stride_per_height"] * cycle["period_s"]
+    return math.sqrt(speed * ratio * height)
+
+
+def warp_at(times, knots, offsets):
+    """Piecewise-linear phase offsets (cycles) at ``times`` from values at ``knots`` (constant outside)."""
+    if offsets is None:
+        return torch.zeros_like(times)
+    knots, offsets = knots.to(times), offsets.to(times)
+    hi = torch.searchsorted(knots, times).clamp(1, len(knots) - 1)
+    lo = hi - 1
+    alpha = ((times - knots[lo]) / (knots[hi] - knots[lo]).clamp_min(1e-6)).clamp(0, 1)
+    return offsets[lo] * (1 - alpha) + offsets[hi] * alpha
+
+
 @torch.no_grad()
-def gait_poses(cycle, person, times, rotations, positions, height, phase=0.0):
+def gait_poses(cycle, person, times, rotations, positions, height, phase=0.0, cadence_scale=1.0, warp=None,
+               hip_scale=None):
     """Local root, body and translation of a far walker at its box times, and what was decided.
 
-    ``phase`` (in cycles) is where the walker is in its stride when its box starts moving.
+    ``phase`` (in cycles) is where the walker is in its stride when its box starts moving,
+    ``cadence_scale`` multiplies the walk-ratio cadence, ``warp`` = (knot times, offsets in cycles) lets
+    the phase drift slowly, and ``hip_scale`` fixes the hip swing instead of searching it.
     """
-    stride = cycle["stride_per_height"] * height
     distance = path_length(positions)
     seconds = float(times[-1] - times[0])
     speed = float(distance[-1]) / seconds if seconds > 0 else 0.0
+    stride = walk_stride(cycle, height, speed) / cadence_scale
     if speed > 0:
         # Keep the step rate within a plausible range of the donor's, whatever the box speed.
         cadence = 1.0 / cycle["period_s"]
         low, high = speed / (CADENCE_RANGE[1] * cadence), speed / (CADENCE_RANGE[0] * cadence)
         stride = min(max(stride, low), high)
-    root, body, translation = sample_cycle(cycle, phase + distance / stride)
+    drift = warp_at(times, *warp) if warp is not None else torch.zeros_like(times)
+    root, body, translation = sample_cycle(cycle, phase + distance / stride + drift)
     turn = 0.0
     direction = local_direction(rotations, positions)
     if direction is not None:
@@ -329,13 +359,17 @@ def gait_poses(cycle, person, times, rotations, positions, height, phase=0.0):
     translation[:, :2] -= (pelvis[:2] + translation[:, :2]).mean(0)
     slip = lambda legs: foot_slip(person, root, legs, translation, times, rotations, positions)
     before, swing = slip(body), hip_swing_deg(body)
-    scales = [k for k in LEG_SCALES if k * swing <= MAX_HIP_SWING_DEG] or [1.0]
-    scale = min(scales, key=lambda k: slip(swing_hips(body, k)))
+    if hip_scale is None:
+        scales = [k for k in LEG_SCALES if k * swing <= MAX_HIP_SWING_DEG] or [min(LEG_SCALES)]
+        hip_scale = min(scales, key=lambda k: slip(swing_hips(body, k)))
+    scale = hip_scale
     body = swing_hips(body, scale)
     floor = local_mesh(person, root, body, translation)[..., 2].amin(-1).median()
     translation[:, 2] += -height / 2 - floor
     decided = {"gait_phase": round(float(phase) % 1.0, 3), "gait_stride_m": round(stride, 3), "gait_cadence_hz": round(speed / stride, 3) if speed > 0 else 0.0,
                "gait_turn_deg": round(math.degrees(turn), 1), "gait_speed_mps": round(speed, 3),
+               "gait_cadence_scale": round(float(cadence_scale), 3),
+               "gait_warp_max": round(float(drift.abs().max()), 3) if len(drift) else 0.0,
                "gait_hip_scale": scale, "gait_hip_swing_deg": round(scale * swing, 1),
                "foot_slip_before_mps": round(before, 3), "foot_slip_mps": round(slip(body), 3)}
     return root, body, translation, decided
