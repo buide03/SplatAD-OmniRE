@@ -301,7 +301,7 @@ def make_config(args):
     settings = {f.name: getattr(base, f.name) for f in fields(TrainerConfig) if f.name != "_target"}
     config = ResearchConfig(**settings)
     config.method_name = "splatad-smpl"
-    config.experiment_name = f"{args.scene}-{RUN_FOLDERS.get(args.variant, args.variant)}"
+    config.experiment_name = args.folder or f"{args.scene}-{RUN_FOLDERS.get(args.variant, args.variant)}"
     config.output_dir = args.output.resolve()
     config.timestamp = args.run_id
     config.max_num_iterations = args.steps
@@ -390,6 +390,8 @@ def main():
                         help="R3: express SMPL roots in their learned cuboid (use --no-smpl-follow-box to ablate)")
     parser.add_argument("--output", type=Path, default=Path("runs"))
     parser.add_argument("--run-id", default="{timestamp}")
+    parser.add_argument("--folder", help="Run folder under --output (default <scene>-<variant>; R3: <scene>-R3-gait). "
+                                         "A new name trains a fresh run and leaves earlier runs untouched.")
     parser.add_argument("--steps", type=int, default=200, help="Number of iterations to execute in this session")
     parser.add_argument("--schedule-steps", type=int, default=30001)
     parser.add_argument("--checkpoint-every", type=int, help="Checkpoint interval. New runs default to 250 steps.")
