@@ -16,6 +16,11 @@ gets the skeleton and skinning of SMPL, with the pose initialized from the scene
   centred in the box and the stance foot stands on the box floor;
 * the hip swing is scaled until the stance foot stays put at the box's speed: 4D-Humans and the
   averaging of several donors both damp the swing, leaving feet that slide with the box;
+* scaling the hip alone cannot give a fast walker's stride, so the stance foot is then locked: in
+  each stance phase (the slower ankle, over consecutive frames) that ankle keeps the scene position it
+  has where it passes under the hip, and a two-joint IK turns the hip and knee to reach it (the knee bends to
+  the hip-ankle distance, the hip swings the leg onto the target), half-way in the frame on each
+  side of the phase and limited to what the leg can reach and a MAX_IK_DEG turn of the hip;
 * the body is as tall as its box: the first SMPL shape coefficient is set to match the box height
   (clamped to 1.45-1.95 m).
 
@@ -39,7 +44,11 @@ COLOUR_RADIUS_M = 0.15
 HIP_ROWS = (0, 1)  # Body rows of the left/right hip.
 ANKLES = (7, 8)  # SMPL joints of the left/right ankle.
 LEG_SCALES = tuple(0.5 + 0.25 * k for k in range(15))  # 0.5x to 4x the donor hip swing.
-MAX_HIP_SWING_DEG = 25.0  # A walking hip flexes about +30 and extends about -10 degrees: +-20 about its mean.
+MAX_HIP_SWING_DEG = 30.0  # About its cycle mean; fast walkers need more than the +-20 of a slow walk.
+LEG_JOINTS = ((1, 4, 7), (2, 5, 8))  # SMPL hip, knee, ankle of the left and right leg.
+MAX_IK_DEG = 30.0  # Largest extra hip turn the foot lock may add.
+REACH = 0.98  # Fraction of the straight-leg length the IK may ask for.
+PELVIS_DROP_M = 0.04  # A walking pelvis bobs about 4-5 cm, lowest in double support.
 STATURE_RANGE_M = (1.45, 1.95)  # Adult statures; a box outside this is more likely loose than the person.
 SHAPE_LIMIT = 3.0  # SMPL shape coefficients are in standard deviations of its training bodies.
 
@@ -330,6 +339,129 @@ def warp_at(times, knots, offsets):
     return offsets[lo] * (1 - alpha) + offsets[hi] * alpha
 
 
+def axis_angle_matrix(axis, angle):
+    """Rotation matrices [..., 3, 3] about unit ``axis`` [..., 3] by ``angle`` [...] (Rodrigues)."""
+    x, y, z = axis.unbind(-1)
+    zero = torch.zeros_like(x)
+    skew = torch.stack((zero, -z, y, z, zero, -x, -y, x, zero), dim=-1).reshape(*axis.shape[:-1], 3, 3)
+    eye = torch.eye(3, dtype=axis.dtype, device=axis.device).expand_as(skew)
+    angle = angle[..., None, None]
+    return eye + angle.sin() * skew + (1 - angle.cos()) * skew @ skew
+
+
+def arc_rotation(u, v, limit=None):
+    """Shortest rotation [..., 3, 3] taking direction ``u`` onto ``v``, optionally capped at ``limit`` rad."""
+    u, v = F.normalize(u, dim=-1), F.normalize(v, dim=-1)
+    cross = torch.cross(u, v, dim=-1)
+    sine = cross.norm(dim=-1)
+    angle = torch.atan2(sine, (u * v).sum(-1))
+    if limit is not None:
+        angle = angle.clamp(max=limit)
+    axis = torch.where(sine[..., None] > 1e-8, cross / sine.clamp_min(1e-8)[..., None], torch.zeros_like(cross))
+    return axis_angle_matrix(axis, torch.where(sine > 1e-8, angle, torch.zeros_like(angle)))
+
+
+def stance_phases(world, times):
+    """Stance phases [(leg, frames)]: runs of consecutive frames (<= 0.2 s apart) with the same stance leg,
+    the one whose ankle moves slowest in the scene (central difference of ``world`` [T, 2, 3])."""
+    step = (world[1:] - world[:-1]).norm(dim=-1) / (times[1:] - times[:-1]).clamp_min(1e-3)[:, None]
+    gap = (times[1:] - times[:-1] > 0.2)[:, None]
+    step = torch.where(gap, torch.full_like(step, float("inf")), step)
+    end = torch.full_like(step[:1], float("inf"))
+    before, after = torch.cat((end, step)), torch.cat((step, end))
+    speed = torch.where(before.isinf(), after, torch.where(after.isinf(), before, (before + after) / 2))
+    lower = speed.argmin(-1).tolist()
+    phases, start = [], 0
+    for i in range(1, len(lower) + 1):
+        if i == len(lower) or lower[i] != lower[start] or float(times[i] - times[i - 1]) > 0.2:
+            phases.append((lower[start], list(range(start, i))))
+            start = i
+    return phases
+
+
+def lock_feet(person, root, body, translation, times, rotations, positions):
+    """Body poses whose stance ankle stays planted through each stance phase (two-joint IK).
+
+    A straight leg cannot reach a foot planted far ahead or behind; a walker's pelvis is lowest in
+    double support for that reason, so it may drop up to PELVIS_DROP_M where the leg falls short.
+    Returns the new body rotations and translations, and the number of frames whose foot was locked.
+    """
+    pose = quat_matrix(torch.cat((root[:, None], body), dim=1))
+    absolute = joint_transforms(pose, person.joints, person.parents)
+    joints = apply(absolute[..., :3, :], person.joints) + translation[:, None]
+    world = joints @ rotations.transpose(-1, -2) + positions[:, None]
+    device = body.device
+    ankles = torch.tensor([leg[2] for leg in LEG_JOINTS], device=device)
+    body = body.clone()
+    locked = 0
+    targets = torch.zeros(2, len(times), 3, device=device)
+    weights = torch.zeros(2, len(times), device=device)
+    for leg, frames in stance_phases(world[:, ankles], times):
+        hip, _, ankle = LEG_JOINTS[leg]
+        index = torch.tensor(frames, device=device)
+        # Plant the foot where it passes under the hip: the leg then reaches equally far forward and back.
+        under = (joints[index, ankle, :2] - joints[index, hip, :2]).norm(dim=-1).argmin()
+        anchor = world[frames[int(under)], ankle]
+        # Locked through the stance phase; half-way in the frame on each side, so the leg leaves and
+        # rejoins its gait pose over two frames instead of popping.
+        around = [f for f in (frames[0] - 1, frames[-1] + 1)
+                  if 0 <= f < len(times) and abs(float(times[f] - times[frames[0] if f < frames[0] else frames[-1]])) <= 0.2]
+        for f, w in [*((f, 1.0) for f in frames), *((f, 0.5) for f in around)]:
+            if w > weights[leg, f]:
+                weights[leg, f] = w
+                targets[leg, f] = anchor
+    # Lower the pelvis where a locked leg falls short, then pose again from there.
+    translation = translation.clone()
+    drop = torch.zeros(len(times), device=device)
+    for leg, (hip, knee, ankle) in enumerate(LEG_JOINTS):
+        index = weights[leg].nonzero().flatten()
+        if not len(index):
+            continue
+        target = ((targets[leg, index] - positions[index])[:, None] @ rotations[index]).squeeze(1)
+        h = joints[index, hip]
+        longest = REACH * ((joints[index, knee] - h).norm(dim=-1) + (joints[index, ankle] - joints[index, knee]).norm(dim=-1))
+        across = (target[:, :2] - h[:, :2]).norm(dim=-1)
+        vertical = (longest.square() - across.square()).clamp_min(0).sqrt()
+        short = ((h[:, 2] - target[:, 2]) - vertical).clamp(0, PELVIS_DROP_M) * weights[leg, index]
+        drop[index] = torch.maximum(drop[index], short)
+    translation[:, 2] -= drop
+    joints = joints - drop[:, None, None] * torch.tensor([0.0, 0.0, 1.0], device=device)
+    for leg, (hip, knee, ankle) in enumerate(LEG_JOINTS):
+        index = weights[leg].nonzero().flatten()
+        if not len(index):
+            continue
+        # The anchor in each frame's box, where the pose lives.
+        target = ((targets[leg, index] - positions[index])[:, None] @ rotations[index]).squeeze(1)
+        weight = weights[leg, index]
+        h, k, a = joints[index, hip], joints[index, knee], joints[index, ankle]
+        thigh, shin = (k - h).norm(dim=-1), (a - k).norm(dim=-1)
+        reach = (target - h).norm(dim=-1).clamp((thigh - shin).abs() + 1e-3, REACH * (thigh + shin))
+        # Knee: bend to the interior angle that puts the ankle at the target's distance from the hip.
+        wanted = ((thigh ** 2 + shin ** 2 - reach ** 2) / (2 * thigh * shin)).clamp(-1, 1).acos()
+        current = F.cosine_similarity(h - k, a - k, dim=-1).clamp(-1, 1).acos()
+        axis = torch.cross(k - h, a - k, dim=-1)
+        fallback = absolute[index, hip, :3, :3] @ torch.tensor([1.0, 0.0, 0.0], device=device)
+        axis = F.normalize(torch.where(axis.norm(dim=-1, keepdim=True) > 1e-6, axis, fallback), dim=-1)
+        # Turning the shin about (thigh x shin) changes the interior angle; keep the sign that reaches.
+        bends = [axis_angle_matrix(axis, sign * (current - wanted)) for sign in (1.0, -1.0)]
+        moved = [k + ((a - k)[:, None] @ bend.transpose(-1, -2)).squeeze(1) for bend in bends]
+        better = (moved[0] - h).norm(dim=-1).sub(reach).abs() <= (moved[1] - h).norm(dim=-1).sub(reach).abs()
+        bend = torch.where(better[:, None, None], bends[0], bends[1])
+        ankle_after = torch.where(better[:, None], moved[0], moved[1])
+        # Hip: swing the bent leg so the ankle lies on the hip-target line.
+        swing = arc_rotation(ankle_after - h, target - h, limit=math.radians(MAX_IK_DEG))
+        hip_global = swing @ absolute[index, hip, :3, :3]
+        knee_global = swing @ bend @ absolute[index, knee, :3, :3]
+        pelvis_global = absolute[index, 0, :3, :3]
+        hip_local = matrix_quat(pelvis_global.transpose(-1, -2) @ hip_global)
+        knee_local = matrix_quat(hip_global.transpose(-1, -2) @ knee_global)
+        alpha = weight[:, None]
+        body[index, hip - 1] = slerp(body[index, hip - 1], hip_local, alpha)
+        body[index, knee - 1] = slerp(body[index, knee - 1], knee_local, alpha)
+        locked += int((weight == 1).sum())
+    return body, translation, locked
+
+
 @torch.no_grad()
 def gait_poses(cycle, person, times, rotations, positions, height, phase=0.0, cadence_scale=1.0, warp=None,
                hip_scale=None):
@@ -366,12 +498,18 @@ def gait_poses(cycle, person, times, rotations, positions, height, phase=0.0, ca
     body = swing_hips(body, scale)
     floor = local_mesh(person, root, body, translation)[..., 2].amin(-1).median()
     translation[:, 2] += -height / 2 - floor
+    unlocked = slip(body)
+    body, translation, locked = lock_feet(person, root, body, translation, times, rotations, positions)
+    # The locked shins tilt the feet; stand the median lowest point on the floor again.
+    floor = local_mesh(person, root, body, translation)[..., 2].amin(-1).median()
+    translation[:, 2] += -height / 2 - floor
     decided = {"gait_phase": round(float(phase) % 1.0, 3), "gait_stride_m": round(stride, 3), "gait_cadence_hz": round(speed / stride, 3) if speed > 0 else 0.0,
                "gait_turn_deg": round(math.degrees(turn), 1), "gait_speed_mps": round(speed, 3),
                "gait_cadence_scale": round(float(cadence_scale), 3),
                "gait_warp_max": round(float(drift.abs().max()), 3) if len(drift) else 0.0,
                "gait_hip_scale": scale, "gait_hip_swing_deg": round(scale * swing, 1),
-               "foot_slip_before_mps": round(before, 3), "foot_slip_mps": round(slip(body), 3)}
+               "foot_slip_before_mps": round(before, 3), "foot_slip_unlocked_mps": round(unlocked, 3),
+               "foot_lock_frames": locked, "foot_slip_mps": round(slip(body), 3)}
     return root, body, translation, decided
 
 

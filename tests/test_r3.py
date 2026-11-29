@@ -811,7 +811,8 @@ def test_far_fit_follows_a_slowly_drifting_pace():
         errors[warp] = choose_phase(walker, fit, cycle, times, *box_at(times), 1.75, steps=24, warp=warp)
     assert errors[True]["gait_warp_max"] > 0.1
     assert errors[True]["gait_phase_cost"] < errors[False]["gait_phase_cost"]
-    assert errors[True]["keypoint_error_px"] < 0.5 * errors[False]["keypoint_error_px"]
+    # The foot lock re-solves the legs per stance phase, so the match is not exact; still far closer.
+    assert errors[True]["keypoint_error_px"] < 0.7 * errors[False]["keypoint_error_px"]
 
 
 def test_keypoints_swapped_left_right_cost_the_same():
@@ -895,3 +896,28 @@ def test_far_gaussians_may_settle_a_few_centimetres_but_not_wander():
     loss.backward()
     grad = walker.means.grad
     assert grad[4, 2] > 0 and grad[[i for i in range(len(grad)) if i != 4]].abs().sum() == 0
+
+
+def test_fast_walker_stance_foot_is_locked_by_hip_and_knee():
+    """A 1.7 m/s walker on a donor swing damped to 30 %: hip scaling alone leaves the stance foot sliding;
+    the two-joint lock holds it, and only hips and knees change."""
+    from research.gait import gait_poses, lock_feet, swing_hips
+    times = torch.arange(30, dtype=torch.float32) / 10
+    walker, box_at = far_walker(times, speed=1.7)
+    cycle = walking_donor_cycle()
+    cycle["body"] = swing_hips(cycle["body"], 0.3)
+    rotations, centers = box_at(times)
+    root, body, shift, decided = gait_poses(cycle, walker, times, rotations, centers, 1.75)
+    print({k: decided[k] for k in ("foot_slip_before_mps", "foot_slip_unlocked_mps", "foot_slip_mps", "foot_lock_frames")})
+    assert decided["foot_lock_frames"] >= 20
+    assert decided["foot_slip_mps"] < 0.8 * decided["foot_slip_unlocked_mps"]
+    # Locking a pose that is already locked changes nothing but hips and knees, and keeps bone lengths.
+    relocked, reshift, _ = lock_feet(walker, root, body, shift, times, rotations, centers)
+    untouched = [row for row in range(23) if row not in (0, 1, 3, 4)]
+    torch.testing.assert_close(relocked[:, untouched], body[:, untouched])
+    from research.gait import local_joints
+    before, after = local_joints(walker, root, body, shift), local_joints(walker, root, relocked, reshift)
+    assert float((shift - reshift).abs().max()) <= 0.04 + 1e-6  # only a small pelvis drop
+    for parent, child in ((1, 4), (4, 7), (2, 5), (5, 8)):
+        torch.testing.assert_close((after[:, child] - after[:, parent]).norm(dim=-1),
+                                   (before[:, child] - before[:, parent]).norm(dim=-1), atol=1e-4, rtol=0)
