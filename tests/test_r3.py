@@ -487,6 +487,92 @@ def test_r3_gradients_reach_meshes_poses_and_box(pedestrian_model_class, monkeyp
     assert "r3_out_of_bound" not in rows
 
 
+def reference_gaussians(person, time, step=0.01):
+    """SMPLTrack._exact_gaussians_at as it was before the batched paths: three separate posings."""
+    from research.geometry import apply, matrix_quat, quat_matrix
+    transform, visible = person._posed(time)
+    ahead, _ = person._posed(time + step)
+    behind, _ = person._posed(time - step)
+    return {
+        "means": apply(transform, person.means), "quats": matrix_quat(transform[..., :3] @ quat_matrix(person.quats)),
+        "velocities": apply((ahead - behind) / (2 * step), person.means) * visible,
+        "scales": person.scales.exp(), "opacities": person.opacities.sigmoid().squeeze(-1) * visible,
+        "features_dc": person.features_dc, "features_rest": person.features_rest,
+    }
+
+
+def test_r3_step_table_and_batched_render_match_the_per_track_path(pedestrian_model_class, monkeypatch):
+    """A training step reads boxes and posed skeletons from one table and poses all tracks together;
+    the Gaussians, every R3 loss and every gradient must match the per-track computation."""
+    import random
+
+    torch.manual_seed(0)
+    planes = {"smpl": {str(i): [0, 0, 1, 0] for i in range(11)}}
+    monkeypatch.setattr(pedestrian_model_class.PedestrianModel, "ground_inputs",
+                        lambda self, manifest: ({"smpl": set(range(11))}, planes))
+    model = build_model(pedestrian_model_class, monkeypatch, "R3", evidence=far_evidence_stub())
+    near, walker = model.people
+    with torch.no_grad():
+        near.translation[5] += torch.tensor([0.0, 0.04, -0.06])
+        walker.translation[5] += torch.tensor([0.02, -0.03, -0.06])
+        walker.body[5, 3] = torch.tensor(about(12, "y"))
+        model.dynamic_actors.offset[:, 1:3] += 0.01 * torch.randn(11, 2, 3)
+        # Poses that differ from frame to frame, and keypoints within reach, so every term has a slope.
+        near.body.add_(0.05 * torch.randn_like(near.body))
+        walker.body.add_(0.05 * torch.randn_like(walker.body))
+        fit = model.far_fits["1"]
+        fit.kp_xy.copy_(fit.project(walker)[0] + torch.tensor([12.0, -8.0]))
+    assert model.pose_times is not None and model.people_together
+    bank = model.gauss_params
+    model.base_packet = {name: bank[name][:0] for name in ("means", "quats", "features_dc", "features_rest")}
+    model.base_packet.update(scales=bank["scales"][:0], opacities=bank["opacities"][:0, 0],
+                             velocities=bank["means"][:0])
+    parameters = [p for p in model.parameters() if p.requires_grad] + [model.dynamic_actors.offset]
+    weights = {}
+
+    def run(batched):
+        random.seed(5)
+        for p in parameters:
+            p.grad = None
+        time = torch.tensor(0.43)
+        if batched:
+            packet = model.scene_gaussians(time)
+        else:
+            saved, model.pose_times = model.pose_times, None
+            try:
+                packet = model.scene_gaussians(time)  # No table: each track queries its own boxes.
+            finally:
+                model.pose_times = saved
+            reference = [reference_gaussians(person, time) for person in model.people]
+            per_track, packet = packet, {name: torch.cat([model.base_packet[name], *(p[name] for p in reference)])
+                                         for name in packet}
+            for name, value in packet.items():  # Each track posing its three times together, outside a step.
+                torch.testing.assert_close(per_track[name], value, rtol=1e-6, atol=1e-7)
+        for name, value in packet.items():
+            weights.setdefault(name, torch.randn_like(value))
+        losses = model.r3_losses()
+        total = sum((weights[name] * value).sum() for name, value in packet.items()) + sum(losses.values())
+        total.backward()
+        model.set_box_table(None)
+        return ({name: value.detach() for name, value in packet.items()},
+                {name: value.detach() for name, value in losses.items()},
+                [None if p.grad is None else p.grad.clone() for p in parameters])
+
+    reference = run(batched=False)
+    batched = run(batched=True)
+    for name in reference[0]:
+        torch.testing.assert_close(batched[0][name], reference[0][name], rtol=1e-6, atol=1e-7)
+    assert batched[1].keys() == reference[1].keys()
+    for name in reference[1]:
+        torch.testing.assert_close(batched[1][name], reference[1][name], rtol=1e-6, atol=1e-9)
+    for got, expected in zip(batched[2], reference[2], strict=True):
+        assert (got is None) == (expected is None)
+        if got is not None:
+            torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-7)
+    # The near track's ground terms and the far walker's evidence terms are all in this comparison.
+    assert {"r3_foot_contact", "r3_foot_slip", "r3_keypoint", "r3_lidar_fit", "r3_trans_smooth"} <= set(batched[1])
+
+
 def dataset_seed(count, lidar, colour=(200, 30, 20)):
     generator = np.random.default_rng(4)
     points = (generator.random((count, 3)) - 0.5).astype(np.float32) * 1.2

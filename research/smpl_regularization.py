@@ -34,9 +34,13 @@ class SMPLRegularizer:
 
     @staticmethod
     def pose_index(person, time):
-        """Nearest valid pose to the training time, or None between separated segments."""
-        index = (person.times - time.reshape(())).abs().argmin()
-        if (person.times[index] - time.reshape(())).abs() > 0.055:
+        """Nearest valid pose to the training time, or None between separated segments.
+
+        Computed on the host copies of the pose times, with ``time`` brought to the host once per step.
+        """
+        times, time = person.times_cpu, time.detach().reshape(()).cpu()
+        index = (times - time).abs().argmin()
+        if (times[index] - time).abs() > 0.055:
             return None
         return int(index)
 
@@ -45,24 +49,25 @@ class SMPLRegularizer:
         if lo < 0 or hi >= len(person.times):
             return False
         span = hi - lo
-        return (int(person.frame_ids[hi] - person.frame_ids[lo]) == span
-                and float(person.times[hi] - person.times[lo]) <= 0.12 * span)
+        times, frame_ids = person.times_cpu, person.frame_ids_cpu
+        return (int(frame_ids[hi] - frame_ids[lo]) == span
+                and float(times[hi] - times[lo]) <= 0.12 * span)
 
     def losses(self, person, time, step, weights):
         out = {}
         index = self.pose_index(person, time)
         if index is None:
             return out
-        device = person.times.device
         if weights["trans_smooth"]:
             interval = random.randint(1, 5)
             lo, hi = index - interval, index + interval
             if self.consecutive(person, lo, hi):
-                pelvis = person.joints_at(torch.tensor([lo, index, hi], device=device))[:, 0]
+                # Poses lo, index and hi, as a strided slice that needs no index tensor on the device.
+                pelvis = person.joints_at(slice(lo, hi + 1, interval))[:, 0]
                 # OmniRe detaches the neighbours, so only the middle pose is pulled.
                 out["trans_smooth"] = (pelvis[2].detach() + pelvis[0].detach() - 2 * pelvis[1]).abs().mean()
         if weights["joint_smooth"] and self.consecutive(person, index - 1, index + 1):
-            joints = person.joints_at(torch.arange(index - 1, index + 2, device=device))
+            joints = person.joints_at(slice(index - 1, index + 2))
             out["joint_smooth"] = ((joints[2] - joints[1]) - (joints[1] - joints[0])).abs().mean()
         if weights.get("local_offset") and getattr(person, "tether_translation", None) is not None:
             # Root position and box position explain the same pixels. Keep the box doing the travel.

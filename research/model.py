@@ -1,6 +1,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, Type
 
 import torch
@@ -10,7 +11,7 @@ from nerfstudio.models.splatad import SplatADModel, SplatADModelConfig
 
 from .far_fit import FarFit, choose_phase
 from .gait import average_cycle, floor_planes, gait_cycle, library_cycle, paint, save_cycle, stature_betas
-from .geometry import BodyModel
+from .geometry import BodyModel, apply, blend, joint_transforms, matrix_quat, quat_matrix, slerp
 from .pose_constraints import PoseConstraints
 from .prepare import PEDESTRIANS, read_json, sha256, validate_tracks
 from .smpl_nodes import GAUSSIAN_PARAMETERS, SMPLTrack
@@ -204,6 +205,7 @@ class PedestrianModel(SplatADModel):
                     # After the ground prefit, so the tether keeps that correction. Saved for resume.
                     person.register_buffer("tether_translation", person.translation.detach().clone())
             self.smpl_regularizers = [SMPLRegularizer(person) for person in self.people]
+            self.prepare_box_table()
         if selected - self.person_index.keys():
             print("Selected UUIDs left rigid:", sorted(selected - self.person_index.keys()))
         # Cuboid seeding ran before removal, keeping these points out of the background.
@@ -228,7 +230,127 @@ class PedestrianModel(SplatADModel):
             boxes, _ = self.dynamic_actors.get_boxes2world(times, flatten=False)
             box = boxes.reshape(len(times), -1, 4, 4)[:, index]
             return box[..., :3, :3], box[..., :3, 3]
+        box_at.actor = index
         return box_at
+
+    def prepare_box_table(self):
+        """Rows of the per-step box table: every pose time of every anchored track, then the render times.
+
+        Each track used to query SplatAD's trajectories (all actors) several times per step, at its own
+        pose times and at the render time. One query per step at the union of those times gives the same
+        rows; the tracks index it. The rows are exact matches, so nothing is interpolated differently.
+        """
+        anchored = [person for person in self.people if person.box_at is not None]
+        if not anchored or len(anchored) != len(self.people) or len({p.parents for p in anchored}) != 1:
+            self.pose_times = None
+            return
+        times = torch.unique(torch.cat([person.times for person in anchored]))
+        self.register_buffer("pose_times", times, persistent=False)
+        self.register_buffer("render_offsets", anchored[0].render_offsets.clone(), persistent=False)
+        offset = 0
+        for person in anchored:
+            rows = torch.searchsorted(times, person.times)
+            if not torch.equal(times[rows], person.times):
+                raise ValueError(f"Pose times of {person.uuid} are missing from the box table")
+            person.register_buffer("box_rows", rows, persistent=False)
+            person.box_rows_list = rows.tolist()
+            person.box_actor = person.box_at.actor
+            person.bank_offset = offset
+            offset += len(person.times)
+        # Each pose's rest skeleton and inverse rest transforms, for the pose bank of every step.
+        self.register_buffer("bank_joints", torch.cat([p.joints.expand(len(p.times), -1, -1) for p in anchored]),
+                             persistent=False)
+        self.register_buffer("bank_inverse", torch.cat([p.inverse_canonical.expand(len(p.times), -1, -1, -1)
+                                                        for p in anchored]), persistent=False)
+        # What render_people needs to pose every track together: pose times padded with +inf (so a
+        # batched search finds what each track's own search finds), frames, offsets and box columns.
+        first = anchored[0]
+        self.people_together = (len({len(p.vertices) for p in anchored}) == 1
+                                and all(torch.equal(p.weights, first.weights) for p in anchored))
+        width = max(len(p.times) for p in anchored)
+        padded = torch.full((len(anchored), width), torch.inf, dtype=times.dtype, device=times.device)
+        for row, person in enumerate(anchored):
+            padded[row, :len(person.times)] = person.times
+        tensor = lambda values: torch.tensor(values, dtype=torch.long, device=times.device)
+        self.register_buffer("people_times", padded, persistent=False)
+        self.register_buffer("people_count", tensor([len(p.times) for p in anchored]), persistent=False)
+        self.register_buffer("people_offset", tensor([p.bank_offset for p in anchored]), persistent=False)
+        self.register_buffer("people_actor", tensor([p.box_actor for p in anchored]), persistent=False)
+        self.register_buffer("bank_times", torch.cat([p.times for p in anchored]), persistent=False)
+        self.register_buffer("bank_frames", torch.cat([p.frame_ids for p in anchored]), persistent=False)
+        self.register_buffer("people_joints", torch.stack([p.joints for p in anchored]), persistent=False)
+        self.register_buffer("people_inverse", torch.stack([p.inverse_canonical for p in anchored]),
+                             persistent=False)
+
+    def box_table(self, time):
+        """All actor boxes at every pose time and at ``time``, ``time`` + 0.01 s and ``time`` - 0.01 s,
+        for one training step. ``time`` is converted like SMPLTrack.get_gaussians_at converts it."""
+        query = time.to(self.pose_times).reshape(1) + self.render_offsets
+        boxes, _ = self.dynamic_actors.get_boxes2world(torch.cat((self.pose_times, query)), flatten=False)
+        boxes = boxes.reshape(len(self.pose_times) + len(query), -1, 4, 4)
+        # The pose bank: every pose of every track through one kinematic chain. The losses read their
+        # poses' joints and skinning transforms from it (SMPLTrack.joints_at, _world_transforms,
+        # local_transforms) instead of running the chain for each of their own pose subsets.
+        people = self.people
+        roots = torch.cat([person.root for person in people])
+        bodies = torch.cat([person.body for person in people])
+        shifts = torch.cat([person.translation for person in people])
+        quats = torch.cat((roots[:, None], bodies), dim=1)
+        rotations = quat_matrix(quats)
+        chain = joint_transforms(rotations, self.bank_joints, people[0].parents)
+        joints = apply(chain[..., :3, :], self.bank_joints)
+        skin = chain @ self.bank_inverse
+        local = torch.cat((skin[..., :3, :3], skin[..., :3, 3:] + shifts[..., None, :, None]), dim=-1)
+        return SimpleNamespace(rotation=boxes[..., :3, :3], position=boxes[..., :3, 3], render=len(self.pose_times),
+                               joints=joints, local=local, quats=quats, shifts=shifts)
+
+    def render_people(self, time, table):
+        """Every track's Gaussians at ``time``, as SMPLTrack._exact_gaussians_at gives them, one track
+        after another, but posed together: each operation runs once for all tracks instead of per track."""
+        people = self.people
+        step = 0.01
+        t = time.to(self.pose_times).reshape(1) + self.render_offsets  # [3]: time, time + step, time - step
+        # SMPLTrack._span of every track at the three times.
+        index = torch.searchsorted(self.people_times, t.expand(len(people), -1).contiguous())
+        last = (self.people_count - 1)[:, None]
+        offset = self.people_offset[:, None]
+        lo, hi = torch.minimum((index - 1).clamp_min(0), last), torch.minimum(index.clamp_min(0), last)
+        times, frames = self.bank_times, self.bank_frames
+        near = torch.where((t - times[lo + offset]).abs() <= (t - times[hi + offset]).abs(), lo, hi)
+        contiguous = ((frames[hi + offset] - frames[lo + offset] == 1)
+                      & (times[hi + offset] - times[lo + offset] <= 0.2))
+        visible = contiguous | ((t - times[near + offset]).abs() <= 0.055)
+        lo, hi = torch.where(contiguous, lo, near) + offset, torch.where(contiguous, hi, near) + offset
+        alpha = ((t - times[lo]) / (times[hi] - times[lo]).clamp_min(1e-6)).clamp(0, 1)
+        # SMPLTrack._posed_together of every track: [P, 3, ...].
+        pose = slerp(table.quats[lo], table.quats[hi], alpha[..., None, None])
+        shift = table.shifts[lo].lerp(table.shifts[hi], alpha[..., None])
+        chain = joint_transforms(quat_matrix(pose), self.people_joints[:, None], people[0].parents)
+        transform = chain @ self.people_inverse[:, None]
+        transform = torch.cat((transform[..., :3, :3], transform[..., :3, 3:] + shift[..., None, :, None]), dim=-1)
+        rows = slice(table.render, table.render + 3)
+        rotation = table.rotation[rows][:, self.people_actor].transpose(0, 1)[:, :, None]
+        position = table.position[rows][:, self.people_actor].transpose(0, 1)
+        transform = torch.cat((rotation @ transform[..., :3], rotation @ transform[..., 3:]
+                               + position[:, :, None, :, None]), dim=-1)
+        transforms = blend(people[0].weights, transform)
+        # SMPLTrack._exact_gaussians_at, with the tracks stacked.
+        stack = lambda name: torch.stack([getattr(person, name) for person in people])
+        means = stack("means")
+        current, shown = transforms[:, 0], visible[:, 0]
+        packet = {
+            "means": apply(current, means),
+            "quats": matrix_quat(current[..., :3] @ quat_matrix(stack("quats"))),
+            "velocities": apply((transforms[:, 1] - transforms[:, 2]) / (2 * step), means) * shown[:, None, None],
+            "scales": stack("scales").exp(),
+            "opacities": stack("opacities").sigmoid().squeeze(-1) * shown[:, None],
+            "features_dc": stack("features_dc"), "features_rest": stack("features_rest"),
+        }
+        return {name: value.flatten(0, 1) for name, value in packet.items()}
+
+    def set_box_table(self, table):
+        for person in self.people:
+            person.box_table = table
 
     def ground_inputs(self, manifest):
         cfg = self.config
@@ -423,12 +545,23 @@ class PedestrianModel(SplatADModel):
         return found
 
     def scene_gaussians(self, time):
+        # The regularizers pick poses on the host. Bring the time over before this step's render is
+        # queued, so this one wait does not hold the losses back until the render has run.
+        r3 = self.training and self.people and self.config.variant == "R3"
+        clock = time.detach().reshape(()).cpu() if r3 else None
         gaussians = super().scene_gaussians(time)
         if self.training:
             self.last_actor_time = time.detach()
+            self.last_actor_clock = (self.last_actor_time, clock)
         if not self.people:
             return gaussians
-        articulated = [node.get_gaussians_at(time, self.human_motion) for node in self.people]
+        # The table lives from this render to the end of get_loss_dict, while the trajectories are fixed.
+        table = self.box_table(time) if self.training and getattr(self, "pose_times", None) is not None else None
+        self.set_box_table(table)
+        if table is not None and self.human_motion and self.people_together:
+            packet = self.render_people(time, table)
+            return {name: torch.cat([value, packet[name]]) for name, value in gaussians.items()}
+        articulated = [node.get_gaussians_at(time, self.human_motion, table) for node in self.people]
         return {name: torch.cat([value, *(person[name] for person in articulated)])
                 for name, value in gaussians.items()}
 
@@ -443,7 +576,16 @@ class PedestrianModel(SplatADModel):
                 self.gauss_params[name] = nn.Parameter(torch.empty_like(saved, device=parameter.device),
                                                        requires_grad=parameter.requires_grad)
         # Fixed SMPL counts preserve the parameter objects and their optimizer contract.
-        return nn.Module.load_state_dict(self, state_dict, **kwargs)
+        result = nn.Module.load_state_dict(self, state_dict, **kwargs)
+        # Pose times and frames are saved buffers; keep the host copies the losses index with in step.
+        for person in getattr(self, "people", ()):
+            person.times_cpu = person.times.detach().cpu().clone()
+            person.frame_ids_cpu = person.frame_ids.detach().cpu().clone()
+            if hasattr(person, "constraints"):
+                person.constraints.near_cpu = person.constraints.near.detach().cpu().clone()
+        if getattr(self, "pose_times", None) is not None:
+            self.prepare_box_table()
+        return result
 
     def get_loss_dict(self, outputs, batch, metrics_dict=None):
         if self.training:
@@ -453,6 +595,9 @@ class PedestrianModel(SplatADModel):
         losses = super().get_loss_dict(outputs, batch, metrics_dict)
         if self.training and self.config.variant == "R3":
             losses.update(self.r3_losses())
+        if self.people:
+            # The optimizer moves the trajectories next; nothing after this may read this step's boxes.
+            self.set_box_table(None)
         return losses
 
     def r3_losses(self):
@@ -462,6 +607,9 @@ class PedestrianModel(SplatADModel):
         terms = defaultdict(list)
         time = self.last_actor_time
         if time is not None:
+            # The regularizers pick poses on the host, with the time scene_gaussians brought over for it.
+            recorded, clock = getattr(self, "last_actor_clock", (None, None))
+            time = clock if recorded is time and clock is not None else time.detach().reshape(()).cpu()
             for person, regularizer in zip(self.people, self.smpl_regularizers):
                 for name, value in regularizer.losses(person, time, self.step, weights).items():
                     terms[name].append(value)

@@ -32,7 +32,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .gait import gait_poses, local_mesh
+from .gait import gait_poses
+from .geometry import apply, blend, constant
 
 # COCO keypoint index -> SMPL joint index. The face has no SMPL joint.
 COCO_TO_SMPL = ((5, 16), (6, 17), (7, 18), (8, 19), (9, 20), (10, 21),
@@ -95,7 +96,7 @@ def rotation_vector(q):
 
 def relative(q, reference):
     """Rotation from ``reference`` to ``q`` (both unit quaternions)."""
-    conjugate = reference * reference.new_tensor([1.0, -1.0, -1.0, -1.0])
+    conjugate = reference * constant((1.0, -1.0, -1.0, -1.0), reference)
     return quat_mul(conjugate, q)
 
 
@@ -156,6 +157,16 @@ class FarFit(nn.Module):
         self.register_buffer("lidar_points", torch.cat(points) if points else torch.zeros(0, 3), persistent=False)
         self.register_buffer("lidar_owner", torch.cat(owners) if owners else torch.zeros(0, dtype=torch.long),
                              persistent=False)
+        # The same returns padded per sweep [G, P, 3] with a validity mask, so a step scores its chosen
+        # sweeps together instead of selecting each one's returns with a mask (a wait on the GPU each).
+        width = max((len(p) for p in points), default=0)
+        padded = torch.zeros(len(points), width, 3)
+        valid = torch.zeros(len(points), width, dtype=torch.bool)
+        for slot, returns in enumerate(points):
+            padded[slot, :len(returns)] = returns
+            valid[slot, :len(returns)] = True
+        self.register_buffer("lidar_padded", padded, persistent=False)
+        self.register_buffer("lidar_valid", valid, persistent=False)
 
         # Gait prior weights [T, 23]: joints and frames without keypoint evidence lean on the gait.
         seen = torch.zeros(len(times), dtype=torch.bool)
@@ -167,6 +178,7 @@ class FarFit(nn.Module):
         steady = ((person.frame_ids[1:] - person.frame_ids[:-1] == 1)
                   & (times[1:] - times[:-1] <= 0.2) & (times[1:] > times[:-1]))
         self.register_buffer("accel_ok", steady[:-1] & steady[1:], persistent=False)
+        self.register_buffer("accel_index", self.accel_ok.nonzero().flatten(), persistent=False)
 
     @property
     def keypoint_observations(self):
@@ -215,14 +227,14 @@ class FarFit(nn.Module):
 
     def pose_accel_loss(self, person):
         """Mean second difference of every joint's rotation away from the gait, over consecutive frames."""
-        if not bool(self.accel_ok.any()):
+        if not len(self.accel_index):
             return None
         rotations = torch.cat((person.root[:, None], person.body), dim=1)
         reference = torch.cat((person.initial_root[:, None], person.initial_body), dim=1)
         offset = rotation_vector(relative(rotations, reference))
         accel = offset[:-2] - 2 * offset[1:-1] + offset[2:]
         # Charbonnier: the norm, smooth at zero.
-        return ((accel.square().sum(-1) + 1e-6).sqrt() - 1e-3)[self.accel_ok].mean()
+        return ((accel.square().sum(-1) + 1e-6).sqrt() - 1e-3)[self.accel_index].mean()
 
     def shape_anchor_loss(self, person):
         """Mean Huber penalty of each Gaussian's canonical drift from its SMPL vertex beyond SHAPE_FREE_M."""
@@ -236,20 +248,21 @@ class FarFit(nn.Module):
             return None
         chosen = torch.arange(self.lidar_frames, device=self.lidar_index.device)
         if frames is not None and self.lidar_frames > frames:
-            chosen = torch.randperm(self.lidar_frames, device=self.lidar_index.device)[:frames]
+            # A uniform random subset, drawn on the device: randperm of a short range is drawn on the host
+            # and copied over, which waits for the GPU.
+            chosen = torch.rand(self.lidar_frames, device=self.lidar_index.device).argsort()[:frames]
         index = self.lidar_index[chosen]
-        mesh = local_mesh(person, person.root[index], person.body[index], person.translation[index], person.means)
-        rotation, position = person.box_at(person.times[index])
+        # research.gait.local_mesh of these poses, with the transforms of the step's pose bank.
+        mesh = apply(blend(person.weights, person.local_transforms(index)), person.means)
+        rotation, position = person.box_poses(index)
         mesh = mesh @ rotation.transpose(-1, -2) + position[:, None]
         anchor_rotation, anchor_position = person.anchor_rotation[index], person.anchor_position[index]
-        penalties = []
-        for slot, group in enumerate(chosen.tolist()):
-            returns = self.lidar_points[self.lidar_owner == group]
-            # The returns were cut with the annotated cuboid, which is the anchor box of this pose.
-            returns = returns @ anchor_rotation[slot].T + anchor_position[slot]
-            nearest = torch.cdist(returns, mesh[slot]).min(-1).values
-            penalties.append(gmof(nearest.square(), LIDAR_SIGMA_M))
-        return torch.cat(penalties).mean()
+        # The returns were cut with the annotated cuboid, which is the anchor box of each pose.
+        returns = self.lidar_padded[chosen] @ anchor_rotation.transpose(-1, -2) + anchor_position[:, None]
+        nearest = torch.cdist(returns, mesh).min(-1).values
+        valid = self.lidar_valid[chosen]
+        # The mean over the real returns of all chosen sweeps; padding rows carry no weight.
+        return (gmof(nearest.square(), LIDAR_SIGMA_M) * valid).sum() / valid.sum()
 
     @torch.no_grad()
     def summary(self, person):

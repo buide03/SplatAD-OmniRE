@@ -17,6 +17,8 @@ class PoseConstraints(nn.Module):
         offsets = planes[:, 3] - normals @ origin
         near = torch.tensor([f in near_frames for f in frames], dtype=torch.bool)
         self.register_buffer("near", near)
+        self.near_cpu = near.clone()  # The nearest pose is picked on the host; see losses.
+        self.register_buffer("pose_ids", torch.arange(len(frames)), persistent=False)
         self.register_buffer("normals", normals)
         self.register_buffer("offsets", offsets)
         self.register_buffer("valid_planes", normals.norm(dim=-1) > 0.9)
@@ -48,19 +50,24 @@ class PoseConstraints(nn.Module):
                 person.translation.add_(person.scene_to_local(vertical.clamp(-0.12, 0.12)[:, None] * up))
 
     def feet_at(self, person, frame):
+        """``frame``: pose indices (a tensor) or one pose index (an int)."""
+        shape = frame.shape if torch.is_tensor(frame) else ()
         vertices = self.sole.flatten()
         world = apply(blend(person.weights[vertices], person._world_transforms(frame)), person.vertices[vertices])
-        world = world.reshape(*frame.shape, *self.sole.shape, 3)
+        world = world.reshape(*shape, *self.sole.shape, 3)
         heights = (world * self.normals[frame][..., None, None, :]).sum(-1)
         lowest = heights.topk(min(4, heights.shape[-1]), largest=False).indices
         points = world.gather(-2, lowest[..., None].expand(*lowest.shape, 3))
-        indices = self.sole.expand(*frame.shape, *self.sole.shape).gather(-1, lowest)
+        indices = self.sole.expand(*shape, *self.sole.shape).gather(-1, lowest)
         return points.mean(-2), indices
 
     def losses(self, person, time):
-        frame = (person.times - time.reshape(())).abs().argmin()
-        left = (frame - 1).clamp_min(0)
-        near = self.near[frame] & ((person.times[frame] - time.reshape(())).abs() <= 0.10)
+        # The nearest pose and whether it is near, on the host copies: indexing the device tensors with
+        # a device index would wait for the GPU once per lookup.
+        times, clock = person.times_cpu, time.detach().reshape(()).cpu()
+        frame = int((times - clock).abs().argmin())
+        left = max(frame - 1, 0)
+        near = bool(self.near_cpu[frame]) and bool((times[frame] - clock).abs() <= 0.10)
         feet, _ = self.feet_at(person, frame)
         normal, offset = self.normals[frame], self.offsets[frame]
         height = feet @ normal + offset
@@ -70,7 +77,7 @@ class PoseConstraints(nn.Module):
 
         # Compare the same support vertices in consecutive frames while a foot is planted.
         indices = self.contact_vertices[frame].flatten()
-        paired = torch.stack((left, frame))
+        paired = self.pose_ids[left:frame + 1] if left < frame else self.pose_ids[frame:frame + 1].expand(2)
         support = apply(blend(person.weights[indices], person._world_transforms(paired)), person.vertices[indices])
         motion = (support[1] - support[0]).reshape(2, -1, 3).mean(1)
         tangent = motion - (motion @ normal)[:, None] * normal
