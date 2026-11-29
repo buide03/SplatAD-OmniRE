@@ -13,21 +13,6 @@ JOINTS = (
 )
 
 
-_CONSTANTS = {}
-
-
-def constant(values, like):
-    """A small constant tensor on ``like``'s device, made once: building it from a list copies it from the
-    host, and a blocking copy waits for every kernel queued before it."""
-    key = (tuple(values), like.device, like.dtype)
-    value = _CONSTANTS.get(key)
-    if value is None:
-        # A normal tensor even when first made under inference mode, so autograd may save it later.
-        with torch.inference_mode(False):
-            value = _CONSTANTS[key] = like.new_tensor(values)
-    return value
-
-
 def quat_matrix(q):
     w, x, y, z = F.normalize(q, dim=-1).unbind(-1)
     return torch.stack((
@@ -60,13 +45,10 @@ def slerp(a, b, alpha):
 
 
 def joint_transforms(rot, joints, parents):
-    """SMPL rest-to-pose transforms, including rotation around the root joint.
-
-    ``joints`` [24, 3], or one rest skeleton per pose [..., 24, 3].
-    """
-    relative = torch.cat((joints[..., :1, :], joints[..., 1:, :] - joints[..., list(parents[1:]), :]), dim=-2)
+    """SMPL rest-to-pose transforms, including rotation around the root joint."""
+    relative = torch.cat((joints[:1], joints[1:] - joints[list(parents[1:])]))
     local = torch.cat((rot, relative[..., None].expand(*rot.shape[:-2], 3, 1)), dim=-1)
-    bottom = constant((0, 0, 0, 1), rot).expand(*local.shape[:-2], 1, 4)
+    bottom = rot.new_tensor([0, 0, 0, 1]).expand(*local.shape[:-2], 1, 4)
     local = torch.cat((local, bottom), dim=-2).unbind(-3)
     accumulated = [local[0]]
     for j, parent in enumerate(parents[1:], 1):

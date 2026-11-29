@@ -124,7 +124,7 @@ class ColabProgress:
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
                         try:
-                            process.wait(timeout=600)
+                            process.wait(timeout=45)
                         except subprocess.TimeoutExpired:
                             process.kill()
                     raise
