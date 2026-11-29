@@ -6,10 +6,12 @@ from typing import Literal, Type
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from nerfstudio.models.splatad import SplatADModel, SplatADModelConfig
 
-from .far_fit import FarFit, choose_phase
+from .far_fit import (PRIOR_SIGMA_RAD, SHAPE_FREE_M, SHAPE_HUBER_M, FarFit, choose_phase, gmof, relative,
+                      rotation_vector)
 from .gait import average_cycle, floor_planes, gait_cycle, library_cycle, paint, save_cycle, stature_betas
 from .geometry import BodyModel, apply, blend, joint_transforms, matrix_quat, quat_matrix, slerp
 from .pose_constraints import PoseConstraints
@@ -206,6 +208,7 @@ class PedestrianModel(SplatADModel):
                     person.register_buffer("tether_translation", person.translation.detach().clone())
             self.smpl_regularizers = [SMPLRegularizer(person) for person in self.people]
             self.prepare_box_table()
+            self.prepare_far_batch()
         if selected - self.person_index.keys():
             print("Selected UUIDs left rigid:", sorted(selected - self.person_index.keys()))
         # Cuboid seeding ran before removal, keeping these points out of the background.
@@ -585,6 +588,8 @@ class PedestrianModel(SplatADModel):
                 person.constraints.near_cpu = person.constraints.near.detach().cpu().clone()
         if getattr(self, "pose_times", None) is not None:
             self.prepare_box_table()
+        if getattr(self, "far_batch", None) is not None:
+            self.prepare_far_batch()
         return result
 
     def get_loss_dict(self, outputs, batch, metrics_dict=None):
@@ -626,12 +631,15 @@ class PedestrianModel(SplatADModel):
         the walkers that have it."""
         cfg = self.config
         terms = defaultdict(list)
+        batch = getattr(self, "far_batch", None)
         for slot, fit in self.far_fits.items():
             person = self.people[int(slot)]
             if cfg.keypoint_weight:
                 terms["keypoint"].append(fit.keypoint_loss(person))
             if cfg.lidar_fit_weight:
                 terms["lidar_fit"].append(fit.lidar_loss(person, cfg.lidar_fit_frames))
+            if batch is not None:
+                continue  # The pose terms below come from far_pose_terms, all walkers at once.
             if getattr(cfg, "gait_prior_weight", 0.0):
                 terms["gait_prior"].append(fit.gait_prior_loss(person))
             if getattr(cfg, "pose_accel_weight", 0.0):
@@ -647,7 +655,70 @@ class PedestrianModel(SplatADModel):
             values = [v for v in values if v is not None]
             if values:
                 losses[f"r3_{name}"] = torch.stack(values).mean() * weights[name]
+        if batch is not None:
+            for name, per_walker in self.far_pose_terms(batch, weights).items():
+                losses[f"r3_{name}"] = per_walker.mean() * weights[name]
         return losses
+
+    def prepare_far_batch(self):
+        """Constants for far_pose_terms: the far walkers' poses laid end to end, which walker owns each
+        pose, the gait-prior weights and their sums, the valid acceleration triples and canonical vertices."""
+        slots = [int(slot) for slot in self.far_fits]
+        if not slots:
+            self.far_batch = None
+            return
+        people = [self.people[slot] for slot in slots]
+        fits = [self.far_fits[str(slot)] for slot in slots]
+        device = people[0].times.device
+        counts = [len(person.times) for person in people]
+        starts = [sum(counts[:walker]) for walker in range(len(counts))]
+        accel = [(walker, fit.accel_index + start) for walker, (fit, start) in enumerate(zip(fits, starts))
+                 if len(fit.accel_index)]
+        long = lambda values: torch.tensor(values, dtype=torch.long, device=device)
+        buffers = {
+            "far_owner": torch.cat([torch.full((n,), walker, device=device) for walker, n in enumerate(counts)]),
+            "far_prior_weight": torch.cat([fit.prior_weight for fit in fits]),
+            "far_prior_sum": torch.stack([fit.prior_weight.sum() for fit in fits]),
+            "far_accel_start": torch.cat([index for _, index in accel]) if accel else long([]),
+            "far_accel_owner": (torch.cat([torch.full((len(index),), walker, device=device) for walker, index in accel])
+                                if accel else long([])),
+            "far_accel_count": long([len(fit.accel_index) for fit in fits]),
+            "far_accel_walkers": long([walker for walker, _ in accel]),
+            "far_vertices": torch.stack([person.vertices for person in people]),
+        }
+        for name, value in buffers.items():
+            self.register_buffer(name, value, persistent=False)
+        self.far_batch = SimpleNamespace(slots=slots, accel=bool(accel))
+
+    def far_pose_terms(self, batch, weights):
+        """FarFit's gait prior, pose acceleration and shape anchor of every far walker [F], computed for
+        all walkers together: the same terms, summed per walker instead of in a loop over walkers."""
+        people = [self.people[slot] for slot in batch.slots]
+        walkers = len(people)
+        terms = {}
+        if weights["gait_prior"]:
+            body = torch.cat([person.body for person in people])
+            initial = torch.cat([person.initial_body for person in people])
+            squared = rotation_vector(relative(body, initial)).square().sum(-1)
+            weighted = (gmof(squared, PRIOR_SIGMA_RAD) * self.far_prior_weight).sum(-1)
+            terms["gait_prior"] = weighted.new_zeros(walkers).index_add(0, self.far_owner, weighted) / self.far_prior_sum
+        if weights["pose_accel"] and batch.accel:
+            rotations = torch.cat([torch.cat((p.root[:, None], p.body), dim=1) for p in people])
+            reference = torch.cat([torch.cat((p.initial_root[:, None], p.initial_body), dim=1) for p in people])
+            offset = rotation_vector(relative(rotations, reference))
+            start = self.far_accel_start
+            accel = offset[start] - 2 * offset[start + 1] + offset[start + 2]
+            charbonnier = ((accel.square().sum(-1) + 1e-6).sqrt() - 1e-3).sum(-1)
+            total = charbonnier.new_zeros(walkers).index_add(0, self.far_accel_owner, charbonnier)
+            mean = total / (self.far_accel_count * offset.shape[1]).clamp_min(1)
+            terms["pose_accel"] = mean[self.far_accel_walkers]
+        if weights["shape_anchor"]:
+            means = torch.stack([person.means for person in people])
+            drift = ((means - self.far_vertices).square().sum(-1) + 1e-12).sqrt()
+            excess = (drift - SHAPE_FREE_M).clamp_min(0)
+            huber = F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=SHAPE_HUBER_M, reduction="none")
+            terms["shape_anchor"] = huber.mean(-1)
+        return terms
 
     def get_param_groups(self):
         groups = super().get_param_groups()

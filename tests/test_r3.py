@@ -573,6 +573,50 @@ def test_r3_step_table_and_batched_render_match_the_per_track_path(pedestrian_mo
     assert {"r3_foot_contact", "r3_foot_slip", "r3_keypoint", "r3_lidar_fit", "r3_trans_smooth"} <= set(batched[1])
 
 
+def test_r3_far_pose_terms_of_all_walkers_match_each_walker(pedestrian_model_class, monkeypatch):
+    """Gait prior, pose acceleration and shape anchor are summed per walker for all far walkers at once;
+    each walker's value and the gradients must match FarFit's own terms."""
+    import copy
+
+    torch.manual_seed(0)
+    model = build_model(pedestrian_model_class, monkeypatch, "R3", evidence=far_evidence_stub())
+    walker, fit = model.people[1], model.far_fits["1"]
+    # Three far walkers whose poses and Gaussians have drifted differently from their gaits.
+    for _ in range(2):
+        model.people.append(copy.deepcopy(walker))
+        model.far_fits[str(len(model.people) - 1)] = copy.deepcopy(fit)
+    with torch.no_grad():
+        for person in model.people[1:]:
+            person.body.add_(0.1 * torch.randn_like(person.body))
+            person.root.add_(0.05 * torch.randn_like(person.root))
+            person.means.add_(0.05 * torch.randn_like(person.means))
+    model.far_fits["2"].accel_index = model.far_fits["2"].accel_index[:0]  # One walker without a steady run.
+    model.prepare_far_batch()
+    weights = {"gait_prior": 1.0, "pose_accel": 1.0, "shape_anchor": 1.0}
+    together = model.far_pose_terms(model.far_batch, weights)
+    walkers = [(model.people[int(slot)], f) for slot, f in model.far_fits.items()]
+    expected = {
+        "gait_prior": torch.stack([f.gait_prior_loss(p) for p, f in walkers]),
+        "pose_accel": torch.stack([f.pose_accel_loss(p) for p, f in walkers if len(f.accel_index)]),
+        "shape_anchor": torch.stack([f.shape_anchor_loss(p) for p, f in walkers]),
+    }
+    assert len(expected["pose_accel"]) == 2
+    for name, value in expected.items():
+        torch.testing.assert_close(together[name], value, rtol=1e-6, atol=1e-9)
+        params = [p for person, _ in walkers for p in (person.root, person.body, person.means)]
+        got = torch.autograd.grad(together[name].sum(), params, allow_unused=True)
+        want = torch.autograd.grad(value.sum(), params, allow_unused=True)
+        for a, b, param in zip(got, want, params, strict=True):
+            # Untouched parameters: None from each walker's own term, zeros from the batch.
+            a = torch.zeros_like(param) if a is None else a
+            b = torch.zeros_like(param) if b is None else b
+            torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-8)
+    # far_losses averages them over walkers, as it did with one value per walker.
+    losses = model.far_losses()
+    torch.testing.assert_close(losses["r3_gait_prior"], expected["gait_prior"].mean() * model.config.gait_prior_weight)
+    torch.testing.assert_close(losses["r3_pose_accel"], expected["pose_accel"].mean() * model.config.pose_accel_weight)
+
+
 def dataset_seed(count, lidar, colour=(200, 30, 20)):
     generator = np.random.default_rng(4)
     points = (generator.random((count, 3)) - 0.5).astype(np.float32) * 1.2
