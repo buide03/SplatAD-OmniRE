@@ -354,6 +354,10 @@ def make_config(args):
                 config.pipeline.model.keypoints_digest = sha256(args.keypoints)
             if args.gait_library:
                 config.pipeline.model.gait_library = args.gait_library.resolve()
+            for name in ("smpl_min_frames", "smpl_min_box_px", "smpl_max_distance_m", "smpl_frame_min_px",
+                         "smpl_cuboid_ground"):
+                if getattr(args, name) is not None:
+                    setattr(config.pipeline.model, name, getattr(args, name))
     config.pipeline.calc_fid_steps = ()
     datamanager = config.pipeline.datamanager
     datamanager.cache_images = datamanager.cache_lidars = "cpu"
@@ -388,6 +392,16 @@ def main():
                         help="R3 folder of scene mean gaits: saved when the scene has near walkers, read when not")
     parser.add_argument("--smpl-follow-box", action=argparse.BooleanOptionalAction, default=True,
                         help="R3: express SMPL roots in their learned cuboid (use --no-smpl-follow-box to ablate)")
+    parser.add_argument("--smpl-min-frames", type=int,
+                        help="R3: direct 4D-Humans frames a pedestrian needs to keep its own SMPL pose (default 5)")
+    parser.add_argument("--smpl-min-box-px", type=float,
+                        help="R3: minimum bbox height of those frames (default 80)")
+    parser.add_argument("--smpl-max-distance-m", type=float,
+                        help="R3: those frames must be closer than this; 0 = box height alone (default 30)")
+    parser.add_argument("--smpl-frame-min-px", type=float,
+                        help="R3: inside an SMPL track, interpolate poses seen through a shorter box (default 0 = off)")
+    parser.add_argument("--smpl-cuboid-ground", action=argparse.BooleanOptionalAction, default=None,
+                        help="R3: SMPL tracks with no near observation stand on their cuboid floor (default off)")
     parser.add_argument("--output", type=Path, default=Path("runs"))
     parser.add_argument("--run-id", default="{timestamp}")
     parser.add_argument("--folder", help="Run folder under --output (default <scene>-<variant>; R3: <scene>-R3-gait). "
@@ -428,6 +442,14 @@ def main():
         parser.error("--keypoints applies to a new R3 run. Resume reuses the saved configuration.")
     if args.gait_library and (args.resume or args.variant != "R3"):
         parser.error("--gait-library applies to a new R3 run. Resume reuses the saved configuration.")
+    smpl_options = ("smpl_min_frames", "smpl_min_box_px", "smpl_max_distance_m", "smpl_frame_min_px",
+                    "smpl_cuboid_ground")
+    if any(getattr(args, name) is not None for name in smpl_options) and (args.resume or args.variant != "R3"):
+        parser.error("The --smpl-* thresholds apply to a new R3 run. Resume reuses the saved configuration.")
+    if ((args.smpl_min_frames is not None and args.smpl_min_frames < 1)
+            or any(getattr(args, name) is not None and getattr(args, name) < 0
+                   for name in ("smpl_min_box_px", "smpl_max_distance_m", "smpl_frame_min_px"))):
+        parser.error("SMPL thresholds must be nonnegative and --smpl-min-frames at least 1")
     if args.resume:
         if not args.checkpoint:
             parser.error("--resume requires --checkpoint")

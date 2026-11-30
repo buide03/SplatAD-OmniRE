@@ -10,7 +10,7 @@ from nerfstudio.models.splatad import SplatADModel, SplatADModelConfig
 
 from .far_fit import FarFit, choose_phase
 from .gait import average_cycle, floor_planes, gait_cycle, library_cycle, paint, save_cycle, stature_betas
-from .geometry import BodyModel
+from .geometry import BodyModel, slerp
 from .pose_constraints import PoseConstraints
 from .prepare import PEDESTRIANS, read_json, sha256, validate_tracks
 from .smpl_nodes import GAUSSIAN_PARAMETERS, SMPLTrack
@@ -37,6 +37,46 @@ def keypoint_silhouettes(keypoints, min_score, pad=0.1, minimum=6):
             found[(uuid, row.get("camera"), round(float(row["timestamp_s"]), 3))] = (
                 min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
     return found
+
+
+def refill_small_poses(track, heights, min_px):
+    """Replace the direct 4D-Humans poses of ``track`` seen through a box shorter than ``min_px``.
+
+    ``heights`` maps frame -> {camera: bbox height px}; a pose is judged by its source camera, else by
+    its tallest observation, and kept when the frame was not observed. Replaced frames keep their
+    cuboid-derived root translation; their root and body rotations are slerped between the nearest kept
+    valid poses, or hold the first/last kept pose at the ends. Returns (track, replaced count); the
+    track is unchanged when nothing is small or fewer than two poses would remain.
+    """
+    frames = track["frames"]
+
+    def small(frame):
+        if not frame["valid"] or frame.get("pose_source") != "4d_humans":
+            return False
+        seen = heights.get(frame["frame_idx"], {})
+        height = seen.get(frame.get("source_cam"), max(seen.values(), default=None))
+        return height is not None and height < min_px
+
+    drop = {i for i, frame in enumerate(frames) if small(frame)}
+    kept = [i for i, frame in enumerate(frames) if frame["valid"] and i not in drop]
+    if not drop or len(kept) < 2:
+        return track, 0
+    out = [dict(frame) for frame in frames]
+    for i in sorted(drop):
+        before = max((k for k in kept if k < i), default=None)
+        after = min((k for k in kept if k > i), default=None)
+        if before is None or after is None:
+            source = frames[after if before is None else before]
+            root, body = source["root_quat_wxyz"], source["body_quats_wxyz"]
+        else:
+            a, b = frames[before], frames[after]
+            alpha = torch.tensor((frames[i]["frame_idx"] - a["frame_idx"]) / (b["frame_idx"] - a["frame_idx"]))
+            quats = slerp(torch.tensor([a["root_quat_wxyz"], *a["body_quats_wxyz"]]),
+                          torch.tensor([b["root_quat_wxyz"], *b["body_quats_wxyz"]]), alpha)
+            root, body = quats[0].tolist(), quats[1:].tolist()
+        out[i].update(root_quat_wxyz=list(root), body_quats_wxyz=[list(q) for q in body],
+                      pose_source="size_interpolation")
+    return {**track, "frames": out}, len(drop)
 
 
 @dataclass
@@ -88,9 +128,16 @@ class PedestrianModelConfig(SplatADModelConfig):
     smpl_follow_box: bool = True
     """Express each SMPL root in its learned cuboid frame, so trajectory optimization moves the mesh."""
     smpl_min_frames: int = 5
-    """Frames with a direct 4D-Humans pose outside the far bin that a track needs to stay SMPL."""
+    """Frames with a direct 4D-Humans pose, close and tall enough, that a track needs to stay SMPL."""
     smpl_min_box_px: float = 80.0
     """Minimum bbox height for such a frame. Tracks below either limit walk with a borrowed gait cycle."""
+    smpl_max_distance_m: float = 30.0
+    """Such a frame must also be closer than this; 0 lets the box height alone decide, at any distance."""
+    smpl_frame_min_px: float = 0.0
+    """Inside an SMPL track, a direct 4D-Humans pose seen through a shorter box is replaced by
+    interpolating the neighbouring kept poses (0 keeps every pose)."""
+    smpl_cuboid_ground: bool = False
+    """SMPL tracks without a near observation stand on their annotated cuboid floor, like gait walkers."""
     ground_path: Path | None = None
     ground_digest: str = ""
     ground_prefit: bool = True
@@ -168,6 +215,10 @@ class PedestrianModel(SplatADModel):
                 # A far or poorly observed pose would drag the mesh; the borrowed gait takes it.
                 self.actor_routes[index]["smpl_rejected"] = f"{quality.get(uuid, 0)} close direct frames"
                 continue
+            if r3 and cfg.smpl_frame_min_px > 0:
+                track, refilled = refill_small_poses(track, self.pose_heights(manifest, uuid), cfg.smpl_frame_min_px)
+                if refilled:
+                    self.actor_routes[index]["small_poses_refilled"] = refilled
             self.person_index[uuid] = len(self.people)
             # Keep the starting LiDAR shuffle identical across rigid and SMPL runs.
             with torch.random.fork_rng(devices=[]):
@@ -193,6 +244,12 @@ class PedestrianModel(SplatADModel):
                                                      metadata["scene_from_world"], cfg.ground_prefit)
                 route.update(ground_planes=int(person.constraints.valid_planes.sum()),
                              stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
+            elif r3 and cfg.smpl_cuboid_ground and self.people[-1].box_at is not None:
+                person = self.people[-1]
+                height = float(self.dynamic_actors.actor_sizes[index][2])
+                person.constraints = PoseConstraints(person, set(person.frame_ids.tolist()),
+                                                     floor_planes(person, height), torch.eye(4), prefit=False)
+                route.update(ground="cuboid_floor", stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
         if not replaced and not r3:
             raise ValueError("No selected UUID with at least two valid SMPL poses matched a PandaSet trajectory")
         if r3:
@@ -212,14 +269,29 @@ class PedestrianModel(SplatADModel):
             self.gauss_params[name] = nn.Parameter(parameter.detach()[keep], requires_grad=parameter.requires_grad)
 
     def smpl_quality(self, manifest):
-        """Per UUID, frames with a direct 4D-Humans pose, outside the far bin, with a tall enough box."""
+        """Per UUID, frames with a direct 4D-Humans pose, close enough, with a tall enough box."""
         cfg = self.config
         frames = {}
         for row in manifest["observations"]:
-            if (row.get("smpl_valid") and row.get("pose_source") == "4d_humans" and row.get("bin") != "far"
+            if not cfg.smpl_max_distance_m:
+                close = True
+            elif "distance_m" in row:
+                close = row["distance_m"] < cfg.smpl_max_distance_m
+            else:  # rows written without distances: the far bin stood for "too far"
+                close = row.get("bin") != "far"
+            if (row.get("smpl_valid") and row.get("pose_source") == "4d_humans" and close
                     and row.get("bbox_height_px", 0) >= cfg.smpl_min_box_px):
                 frames.setdefault(row["uuid"], set()).add(row["frame"])
         return {uuid: len(found) for uuid, found in frames.items()}
+
+    @staticmethod
+    def pose_heights(manifest, uuid):
+        """Frame -> {camera: bbox height in px} of one UUID's observations."""
+        heights = {}
+        for row in manifest["observations"]:
+            if row["uuid"] == uuid:
+                heights.setdefault(row["frame"], {})[row["camera"]] = row.get("bbox_height_px", 0)
+        return heights
 
     def box_reader(self, index):
         """Rotations [T, 3, 3] and centers [T, 3] of one actor box, from the trajectory being optimized."""

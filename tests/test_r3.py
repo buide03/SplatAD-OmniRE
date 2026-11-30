@@ -211,7 +211,7 @@ def close_rows(uuid, frames, height=200, bin_name="near", source="4d_humans"):
 
 
 def build_model(module, monkeypatch, variant, observations=None, seeds=None, donor_walks=True, evidence=None,
-                library=None, gait_min_speed=0.2):
+                library=None, gait_min_speed=0.2, tracks=None, **config):
     walk = torch.eye(4).repeat(4, 1, 1)
     walk[:, 0, 3] = torch.arange(4) * 0.4
     trajectories = [
@@ -223,7 +223,7 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
     if observations is None:
         observations = close_rows("smpl", range(6))
     documents = {"manifest": {"selected_uuids": ["smpl"], "tracks_sha256": "tracks", "observations": observations},
-                 "tracks": {"tracks": [toy_track("smpl", period=0.6 if donor_walks else None)], "body_sha256": "body"}}
+                 "tracks": {"tracks": tracks or [toy_track("smpl", period=0.6 if donor_walks else None)], "body_sha256": "body"}}
     monkeypatch.setattr(module, "read_json", documents.__getitem__)
     monkeypatch.setattr(module, "validate_tracks", lambda document, _scene: document)
     monkeypatch.setattr(module, "sha256", lambda path: path)
@@ -235,11 +235,14 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
         gait_min_travel=0.5, gait_min_speed=gait_min_speed,
         trans_smooth_weight=0.01, joint_smooth_weight=0.01, knn_weight=0.001, max_scale_weight=0.05,
         sharp_shape_weight=1.0, contact_weight=0.1, slip_weight=0.1,
-        smpl_follow_box=True, smpl_min_frames=5, smpl_min_box_px=80.0, local_offset_weight=0.01,
+        smpl_follow_box=True, smpl_min_frames=5, smpl_min_box_px=80.0, smpl_max_distance_m=30.0,
+        smpl_frame_min_px=0.0, smpl_cuboid_ground=False, local_offset_weight=0.01,
         deform_seed_path=None, deform_seed_digest="", deform_seed_min_points=64, init_scale=0.2,
         keypoints_path=None, keypoints_digest="", keypoint_min_score=0.3, keypoint_weight=0.05,
         lidar_fit_weight=0.05, lidar_fit_frames=4, gait_phase_steps=24, gait_library=library, far_ground=True,
         gait_prior_weight=0.05, pose_accel_weight=0.1, shape_anchor_weight=0.05, occluder_margin_m=0.5)
+    for name, value in config.items():
+        setattr(model.config, name, value)
     if seeds is not None:
         monkeypatch.setattr(module.PedestrianModel, "deform_seeds", lambda self: seeds)
     if evidence is not None:
@@ -921,3 +924,61 @@ def test_fast_walker_stance_foot_is_locked_by_hip_and_knee():
     for parent, child in ((1, 4), (4, 7), (2, 5), (5, 8)):
         torch.testing.assert_close((after[:, child] - after[:, parent]).norm(dim=-1),
                                    (before[:, child] - before[:, parent]).norm(dim=-1), atol=1e-4, rtol=0)
+
+
+def test_r3_keeps_4d_humans_pose_for_a_tall_box_at_any_distance(pedestrian_model_class, monkeypatch):
+    # Six direct poses through 120 px boxes, 40 m away.
+    rows = [{**row, "distance_m": 40.0} for row in close_rows("smpl", range(6), height=120, bin_name="far")]
+    quality = pedestrian_model_class.PedestrianModel.smpl_quality
+
+    def counted(observations, **config):
+        settings = {"smpl_max_distance_m": 30.0, "smpl_min_box_px": 80.0, **config}
+        return quality(SimpleNamespace(config=SimpleNamespace(**settings)), {"observations": observations})
+
+    assert counted(rows) == {}  # the default keeps the old 30 m limit
+    assert counted(rows, smpl_max_distance_m=0.0) == {"smpl": 6}
+    assert counted(rows, smpl_max_distance_m=50.0) == {"smpl": 6}
+    assert counted(rows, smpl_max_distance_m=0.0, smpl_min_box_px=121.0) == {}
+    # Rows without a distance fall back to the far bin.
+    assert counted([{k: v for k, v in row.items() if k != "distance_m"} for row in rows]) == {}
+    by_size = build_model(pedestrian_model_class, monkeypatch, "R3", observations=rows, smpl_max_distance_m=0.0)
+    assert by_size.actor_routes[1]["representation"] == "smpl"
+
+
+def test_small_direct_poses_are_interpolated_from_the_kept_ones(pedestrian_model_class):
+    refill = pedestrian_model_class.refill_small_poses
+    track = toy_track("p", frames=5)
+    for i, frame in enumerate(track["frames"]):
+        frame.update(pose_source="4d_humans", source_cam="front", root_quat_wxyz=about(10 * i, "z"),
+                     body_quats_wxyz=[about(20 * i)] * 23)
+    track["frames"][3]["pose_source"] = "omnire_interpolation"
+    heights = {0: {"front": 30}, 1: {"front": 200}, 2: {"front": 40, "left": 300}, 3: {"front": 10},
+               4: {"front": 200}}
+    out, count = refill(track, heights, 60)
+    frames = out["frames"]
+    # Frame 0 holds the first kept pose; frame 2 is judged by its source camera and slerped between
+    # frames 1 and 3; frame 3 is not a direct pose and stays, though small.
+    assert count == 2 and [f["pose_source"] for f in frames] == [
+        "size_interpolation", "4d_humans", "size_interpolation", "omnire_interpolation", "4d_humans"]
+    np.testing.assert_allclose(frames[0]["root_quat_wxyz"], about(10, "z"), atol=1e-6)
+    np.testing.assert_allclose(frames[2]["root_quat_wxyz"], about(20, "z"), atol=1e-6)
+    np.testing.assert_allclose(frames[2]["body_quats_wxyz"][5], about(40), atol=1e-6)
+    assert frames[2]["root_translation"] == track["frames"][2]["root_translation"]
+    assert track["frames"][0]["pose_source"] == "4d_humans"  # the input is not modified
+    # Unobserved frames are kept, and a track that would keep fewer than two poses is left alone.
+    assert refill(track, {}, 60) == (track, 0)
+    assert refill(track, {f: {"front": 10} for f in range(5)}, 60) == (track, 0)
+
+
+def test_r3_refills_small_poses_and_grounds_far_smpl_on_its_cuboid(pedestrian_model_class, monkeypatch):
+    rows = [{**row, "distance_m": 40.0} for row in close_rows("smpl", range(6), height=120, bin_name="far")]
+    rows.append({**rows[0], "frame": 8, "bbox_height_px": 30})
+    track = toy_track("smpl", period=0.6)
+    for frame in track["frames"]:
+        frame.update(pose_source="4d_humans", source_cam="front")
+    model = build_model(pedestrian_model_class, monkeypatch, "R3", observations=rows, tracks=[track],
+                        smpl_max_distance_m=0.0, smpl_frame_min_px=60.0, smpl_cuboid_ground=True)
+    route = model.actor_routes[1]
+    assert route["representation"] == "smpl" and route["small_poses_refilled"] == 1
+    assert route["ground"] == "cuboid_floor" and "ground_planes" not in route
+    torch.testing.assert_close(model.people[0].constraints.offsets, torch.full((11,), 0.5))

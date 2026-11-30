@@ -189,3 +189,10 @@ def test_smooth_replay_smpl_root_keeps_keyframes_and_does_not_bridge_gaps():
     assert torch.allclose(first, second, atol=0.015)
     assert not track.get_gaussians_at(torch.tensor(0.3))["opacities"].any()
     assert not track.get_gaussians_at(torch.tensor(0.03), motion=False)["velocities"].any()
+
+
+def test_distance_bins_follow_the_configured_edges():
+    from research.prepare import bin_for
+
+    assert [bin_for(d) for d in (15, 16, 30)] == ["near", "mid", "far"]
+    assert [bin_for(d, 20, 40) for d in (18, 25, 39.9, 40)] == ["near", "mid", "mid", "far"]

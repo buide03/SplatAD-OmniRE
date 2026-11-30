@@ -107,10 +107,10 @@ def box_records(scene, frame, labels=PEDESTRIANS):
             yield row
 
 
-def bin_for(distance):
-    if distance <= 15:
+def bin_for(distance, near_max=15.0, far_min=30.0):
+    if distance <= near_max:
         return "near"
-    return "far" if distance >= 30 else "mid"
+    return "far" if distance >= far_min else "mid"
 
 
 def validate_tracks(document, scene):
@@ -367,7 +367,7 @@ def inventory(args):
                 rows.append({
                     "scene_id": args.scene, "uuid": uuid, "camera": name, "frame": f, "scan": f,
                     "timestamp_s": camera[3], "lidar_timestamp_s": times[f], "distance_m": distance,
-                    "bin": bin_for(distance), "bbox_xyxy": bbox, "bbox_height_px": y2 - y1,
+                    "bin": bin_for(distance, args.near_max_m, args.far_min_m), "bbox_xyxy": bbox, "bbox_height_px": y2 - y1,
                     "bbox_source": "reviewed" if "bbox_xyxy" in review else "projected_cuboid",
                     "limbs_visible": visible, "occlusion": occlusion, "raw_lidar_hits": hits,
                     "smpl_valid": pose_source is not None, "pose_source": pose_source,
@@ -424,8 +424,8 @@ def inventory(args):
                                           for g in by_frame.values()), default=0),
         }
     dump_json(args.output, {
-        "schema_version": 1, "scene_id": args.scene, "cameras": args.cameras, "near_max_m": 15,
-        "far_min_m": 30, "min_bbox_height_px": args.min_height, "reviewed": bool(args.review),
+        "schema_version": 1, "scene_id": args.scene, "cameras": args.cameras, "near_max_m": args.near_max_m,
+        "far_min_m": args.far_min_m, "min_bbox_height_px": args.min_height, "reviewed": bool(args.review),
         "tracks_sha256": sha256(args.tracks) if args.tracks else None, "selected_uuids": tracks_selected,
         "foot_contacts": read_json(args.review).get("foot_contacts", []) if args.review else [],
         "coverage": counts, "observations": rows,
@@ -453,6 +453,8 @@ def main():
     scan.add_argument("--cameras", nargs="+", choices=CAMERAS, default=["front_right"])
     scan.add_argument("--min-height", type=int, default=28)
     scan.add_argument("--probe-frames", type=int, default=8)
+    scan.add_argument("--near-max-m", type=float, default=15.0, help="Camera distance of the near bin's far edge")
+    scan.add_argument("--far-min-m", type=float, default=30.0, help="Camera distance where the far bin starts")
     scan.set_defaults(action=inventory)
     for subparser in (export, scan):
         subparser.add_argument("--raw", type=Path, required=True)
@@ -461,6 +463,8 @@ def main():
     args = parser.parse_args()
     if args.action is inventory and (args.min_height < 1 or args.probe_frames < 1):
         parser.error("Observation height and probe count must be positive")
+    if args.action is inventory and not 0 < args.near_max_m < args.far_min_m:
+        parser.error("Distance bins need 0 < --near-max-m < --far-min-m")
     args.action(args)
 
 
