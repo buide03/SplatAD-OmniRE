@@ -44,6 +44,18 @@ Ba thay đổi khác ở adapter SMPL của R3:
 | Vận tốc SMPL tính trong `no_grad` | Vận tốc là sai phân trung tâm của Gaussian đã đặt pose tại t ± 10 ms, có gradient, gồm cả chuyển động khớp, gốc và hộp |
 | Người xa có SMPL kém vẫn đi theo SMPL | Track chỉ giữ pose 4D-Humans khi có ít nhất `smpl_min_frames` = 5 frame pose trực tiếp, ngoài nhóm xa và bbox cao ít nhất `smpl_min_box_px` = 80 px. Track không đạt mà có di chuyển dùng chu kỳ bước mượn. Ở cảnh 030 cả 8 track SMPL đều đạt (27–77 frame) |
 
+#### R3-hybrid (nhánh `r3-pedestrian-hybrid`, thư mục `<cảnh>-R3-hybrid`)
+
+R3-hybrid giữ nguyên người gần và dáng đi mượn của R3-gait-v4, và thêm ba thay đổi cho người xa:
+
+1. **Người xa còn dùng được 4D-Humans thì giữ 4D-Humans** (`research/pose_quality.py`). Track không đạt luật người gần (5 frame trực tiếp, ngoài nhóm xa, bbox ≥ 80 px) được kiểm tra từng frame: frame do 4D-Humans đo trực tiếp (không phải OmniRe nội suy), bbox cao nhất qua các camera ≥ 50 px (`far_smpl_min_box_px`), và khớp SMPL chiếu lên ảnh nằm trong 0,15 chiều cao bbox (trung vị, `far_smpl_max_error`) quanh keypoint ViTPose, cho phép đảo trái/phải theo nhóm tay và nhóm chân. Frame không đủ 6 keypoint tin cậy để kiểm tra cần bbox ≥ 80 px như cũ. Track giữ 4D-Humans khi có ≥ 5 frame tốt chiếm ≥ 40% số frame (`far_smpl_min_fraction`); frame xấu nằm giữa hai frame tốt được slerp từ hai frame đó. Các track này (`representation: smpl_far`) không cho mượn dáng đi, đứng trên đáy cuboid, và nhận `r3_keypoint`, `r3_lidar_fit`, `r3_gait_prior` (quanh pose 4D-Humans đã làm sạch), `r3_pose_accel`, `r3_shape_anchor` như người đi dáng mượn. Track bị loại ghi `far_smpl_checked` trong `scene_routes.json` và đi dáng mượn như v4. Xem trước cách phân luồng mà không cần train:
+
+   ```bash
+   python -m research.pose_quality --tracks TRACKS.json --manifest MANIFEST.json --keypoints KEYPOINTS.json --body SMPL.npz
+   ```
+2. **Keypoint kéo mạnh hơn ở chỗ nhìn rõ.** `keypoint_weight` tăng từ 0,05 lên 0,1. Frame có ≥ 8 keypoint tin cậy không bị che (`gait_prior_strong_keypoints`) chỉ chịu 0,3 lần prior dáng đi (`gait_prior_strong_scale`), nên ảnh quyết định tư thế ở đó; frame không có keypoint vẫn chịu gấp 3 như cũ.
+3. **`r3_person_rgb`** (`research/person_rgb.py`). Mỗi bước, mesh của từng người xa trong ảnh vừa render được chiếu bằng camera đó để lấy crop (nới 10%), rồi tính L1 trên crop, lấy trung bình theo crop, nên người 40 px nặng ngang người 300 px. Trọng số 0,1, tắt trước bước 2.000 rồi tăng tuyến tính tới bước 4.000 (`person_rgb_start`, `person_rgb_ramp`): màu chỉ kéo chân tay được vài pixel, nên keypoint và LiDAR đưa pose về gần đúng trước. `person_rgb_scope: all` áp cho cả người gần.
+
 #### Người ở xa: chu kỳ bước mượn thay cho MLP biến dạng
 
 Bản R3 trước dùng `DeformableNodes` của OmniRe (MLP theo vị trí, thời gian và embedding) cho 9 người xa của cảnh 030 (35–66 m, cao 29–96 px). Kiểm chứng trên checkpoint 10.000 bước cho thấy MLP chỉ dịch chân 1–2,4 cm theo thời gian và tắt MLP đổi PSNR vùng người trong khoảng ±0,8 dB: người xa trượt theo hộp. Loss so màu từng pixel không kéo được chân đi vài chục pixel tới vị trí thật, nên MLP không có tiền nghiệm chuyển động thì dừng ở hình trung bình. OmniRe cũng không có cơ chế riêng cho trường hợp này.

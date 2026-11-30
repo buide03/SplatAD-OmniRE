@@ -211,7 +211,7 @@ def close_rows(uuid, frames, height=200, bin_name="near", source="4d_humans"):
 
 
 def build_model(module, monkeypatch, variant, observations=None, seeds=None, donor_walks=True, evidence=None,
-                library=None, gait_min_speed=0.2):
+                library=None, gait_min_speed=0.2, track=None, extra=None):
     walk = torch.eye(4).repeat(4, 1, 1)
     walk[:, 0, 3] = torch.arange(4) * 0.4
     trajectories = [
@@ -223,7 +223,8 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
     if observations is None:
         observations = close_rows("smpl", range(6))
     documents = {"manifest": {"selected_uuids": ["smpl"], "tracks_sha256": "tracks", "observations": observations},
-                 "tracks": {"tracks": [toy_track("smpl", period=0.6 if donor_walks else None)], "body_sha256": "body"}}
+                 "tracks": {"tracks": [track or toy_track("smpl", period=0.6 if donor_walks else None)],
+                            "body_sha256": "body"}}
     monkeypatch.setattr(module, "read_json", documents.__getitem__)
     monkeypatch.setattr(module, "validate_tracks", lambda document, _scene: document)
     monkeypatch.setattr(module, "sha256", lambda path: path)
@@ -240,6 +241,7 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
         keypoints_path=None, keypoints_digest="", keypoint_min_score=0.3, keypoint_weight=0.05,
         lidar_fit_weight=0.05, lidar_fit_frames=4, gait_phase_steps=24, gait_library=library, far_ground=True,
         gait_prior_weight=0.05, pose_accel_weight=0.1, shape_anchor_weight=0.05, occluder_margin_m=0.5)
+    model.config.__dict__.update(extra or {})
     if seeds is not None:
         monkeypatch.setattr(module.PedestrianModel, "deform_seeds", lambda self: seeds)
     if evidence is not None:
@@ -921,3 +923,131 @@ def test_fast_walker_stance_foot_is_locked_by_hip_and_knee():
     for parent, child in ((1, 4), (4, 7), (2, 5), (5, 8)):
         torch.testing.assert_close((after[:, child] - after[:, parent]).norm(dim=-1),
                                    (before[:, child] - before[:, parent]).norm(dim=-1), atol=1e-4, rtol=0)
+
+
+# R3-hybrid: far 4D-Humans tracks, an evidence-scaled gait prior and per-person RGB crops.
+
+FAR_SMPL = {"far_smpl": True, "far_smpl_min_box_px": 50.0, "far_smpl_unchecked_box_px": 80.0,
+            "far_smpl_max_error": 0.15, "far_smpl_min_fraction": 0.4}
+
+
+def measured_track(uuid="smpl", frames=11):
+    track = toy_track(uuid, frames=frames)
+    for frame in track["frames"]:
+        frame["pose_source"] = "4d_humans"
+    return track
+
+
+def agreeing_keypoints(track, shift=0.0, height=60.0):
+    """ViTPose rows that a side camera would report for ``track`` as posed (research.pose_quality)."""
+    from research import pose_quality as pq
+
+    body = toy_body()
+    rest = body.canonical(None)[1].numpy()
+    camera = side_camera((0.0, -10.0, 0.0))
+    rotation, origin = np.asarray(camera["camera_rotation"]), np.asarray(camera["camera_origin"])
+    rows = []
+    for frame in track["frames"]:
+        joints = pq.posed_joints(rest, body.parents, frame["root_quat_wxyz"], frame["body_quats_wxyz"],
+                                 frame["root_translation"])
+        local = (joints - origin) @ rotation
+        pixel = local[:, :2] / local[:, 2:] * 1000 + [960.0, 540.0]
+        keypoints = np.zeros((17, 2))
+        for coco, smpl in pq.COCO_TO_SMPL:
+            keypoints[coco] = pixel[smpl]
+        keypoints[:, 0] += shift
+        top = float(pixel[:, 1].min()) - 5
+        rows.append({"uuid": track["uuid"], "camera": "front", "frame": frame["frame_idx"],
+                     "timestamp_s": frame["timestamp_s"], "keypoints_xy": keypoints.tolist(),
+                     "scores": [0.0] * 5 + [0.9] * 12, "bbox_xyxy": [0.0, top, 10.0, top + height], **camera})
+    return rows
+
+
+def test_far_4d_humans_track_that_agrees_with_vitpose_keeps_its_pose(pedestrian_model_class, monkeypatch):
+    track = measured_track()
+    evidence = ({"smpl": agreeing_keypoints(track)}, {}, [i / 10 for i in range(11)])
+    model = build_model(pedestrian_model_class, monkeypatch, "R3", track=track, evidence=evidence,
+                        observations=close_rows("smpl", range(11), height=60, bin_name="far"), extra=FAR_SMPL)
+    route = model.actor_routes[1]
+    assert route["representation"] == "smpl_far"
+    assert route["far_smpl_good_frames"] == 11 and route["far_smpl_good_fraction"] == 1.0
+    assert route["ground"] == "cuboid_floor" and route["keypoint_observations"] == 11
+    assert list(model.far_fits) == ["0"] and model.people[0].far_smpl
+    # A far 4D-Humans track lends no gait, so the walker without a near donor stays rigid.
+    assert model.actor_routes[2]["representation"] == "rigid"
+    model.last_actor_time = torch.tensor(0.5)
+    assert {"r3_keypoint", "r3_gait_prior"} <= set(model.r3_losses())
+
+
+def test_far_4d_humans_track_that_disagrees_with_vitpose_is_rejected(pedestrian_model_class, monkeypatch):
+    track = measured_track()
+    evidence = ({"smpl": agreeing_keypoints(track, shift=40.0)}, {}, [i / 10 for i in range(11)])
+    # Rejected, it would walk the borrowed gait; with no near donor in this toy scene R3 has no one left.
+    with pytest.raises(ValueError, match="no usable SMPL track"):
+        build_model(pedestrian_model_class, monkeypatch, "R3", track=track, evidence=evidence,
+                    observations=close_rows("smpl", range(11), height=60, bin_name="far"), extra=FAR_SMPL)
+    from research import pose_quality as pq
+
+    rest = toy_body().canonical(None)[1].numpy()
+    verdict, _ = pq.assess(track, rest, toy_body().parents, {("smpl", f): 60.0 for f in range(11)},
+                           evidence[0]["smpl"], pq.QualityRules())
+    assert verdict["good_frames"] == [] and not verdict["keep_4d_humans"]
+
+
+def test_near_tracks_ignore_the_far_check(pedestrian_model_class, monkeypatch):
+    model = build_model(pedestrian_model_class, monkeypatch, "R3", extra=FAR_SMPL)
+    assert [route["representation"] for route in model.actor_routes] == ["rigid", "smpl", "smpl_gait", "rigid"]
+    assert "far_smpl_good_frames" not in model.actor_routes[1]
+
+
+def test_far_fit_prior_leans_on_the_image_where_many_keypoints_are_seen():
+    from research.far_fit import COCO_TO_SMPL
+
+    times = torch.arange(5, dtype=torch.float32) / 10
+    walker, _ = far_walker(times)
+    rows, _ = evidence_from(walker, times)
+    rows = rows[:2]
+    rows[1]["scores"] = [0.0] * 5 + [0.9] * 4 + [0.0] * 8
+    observed = [j - 1 for _, j in COCO_TO_SMPL]
+    fit = FarFit(walker, rows, [], torch.eye(4), 0.0, [], 1.75, strong_keypoints=8, strong_scale=0.3)
+    frames = (fit.prior_weight * 3)[:, observed]
+    torch.testing.assert_close(frames[:3, 0], torch.tensor([0.3, 1.0, 3.0]))
+    assert fit.strong_frames == 1 and fit.summary(walker)["keypoint_strong_frames"] == 1
+    default = FarFit(walker, rows, [], torch.eye(4), 0.0, [], 1.75)
+    torch.testing.assert_close(default.prior_weight[0], default.prior_weight[1])
+
+
+def test_person_crop_follows_the_projected_mesh():
+    from research.person_rgb import crop_l1, projected_box, ramp
+
+    viewmat, lens = torch.eye(4), torch.tensor([[100.0, 0, 50], [0, 100.0, 50], [0, 0, 1]])
+    points = torch.tensor([[-0.1, -0.5, 5.0], [0.1, 0.5, 5.0], [0.0, 0.0, 5.0]])
+    assert projected_box(points, viewmat, lens, 100, 100) == (46, 38, 54, 62)
+    assert projected_box(points * torch.tensor([1, 1, -1.0]), viewmat, lens, 100, 100) is None  # behind
+    assert projected_box(points * 0.05 + torch.tensor([0, 0, 4.75]), viewmat, lens, 100, 100) is None  # tiny
+    assert projected_box(points + torch.tensor([3.0, 0, 0]), viewmat, lens, 100, 100) is None  # off image
+    prediction, target = torch.zeros(100, 100, 3), torch.ones(100, 100, 3)
+    mask = torch.zeros(100, 100, 1)
+    mask[40:50] = 1
+    assert float(crop_l1(prediction, target, (46, 38, 54, 62))) == pytest.approx(1.0)
+    assert float(crop_l1(prediction, target * mask, (46, 38, 54, 62), mask)) == pytest.approx(1.0)
+    assert [ramp(s, 2000, 2000) for s in (0, 1999, 3000, 9000)] == [0.0, 0.0, 0.5, 1.0]
+
+
+def test_person_rgb_term_starts_late_and_weighs_each_far_walker_crop(pedestrian_model_class, monkeypatch):
+    rgb = {"person_rgb_weight": 0.1, "person_rgb_start": 2000, "person_rgb_ramp": 2000,
+           "person_rgb_scope": "far", "person_rgb_margin": 0.1}
+    model = build_model(pedestrian_model_class, monkeypatch, "R3", evidence=far_evidence_stub(), extra=rgb)
+    model.get_gt_img = lambda image: image
+    model.composite_with_background = lambda image, background: image
+    # OpenCV camera at (2, -10, 0.5) looking along world +y, 1000 px focal length.
+    viewmat = torch.tensor([[1.0, 0, 0, -2.0], [0, 0, -1.0, 0.5], [0, 1.0, 0, 10.0], [0, 0, 0, 1.0]])
+    lens = torch.tensor([[1000.0, 0, 1000.0], [0, 1000.0, 500.0], [0, 0, 1.0]])
+    model.last_camera_view = (viewmat, lens)
+    model.last_actor_time = torch.tensor(0.5)
+    outputs = {"rgb": torch.zeros(1000, 2000, 3), "background": torch.zeros(3)}
+    batch = {"image": torch.ones(1000, 2000, 3)}
+    model.step = 0
+    assert model.person_rgb_loss(outputs, batch) is None
+    model.step = 4000
+    assert float(model.person_rgb_loss(outputs, batch)) == pytest.approx(0.1)

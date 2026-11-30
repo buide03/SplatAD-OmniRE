@@ -29,7 +29,7 @@ from .smpl_nodes import GAUSSIAN_PARAMETERS
 
 # R3 checkpoints live apart from those of the R3 that still used a deformation MLP for far walkers, so a
 # finished MLP run is neither resumed nor mistaken for the gait version. The notebook reads the same names.
-RUN_FOLDERS = {"R3": "R3-gait"}
+RUN_FOLDERS = {"R3": "R3-hybrid"}
 
 
 def append_jsonl(path, row):
@@ -390,7 +390,7 @@ def main():
                         help="R3: express SMPL roots in their learned cuboid (use --no-smpl-follow-box to ablate)")
     parser.add_argument("--output", type=Path, default=Path("runs"))
     parser.add_argument("--run-id", default="{timestamp}")
-    parser.add_argument("--folder", help="Run folder under --output (default <scene>-<variant>; R3: <scene>-R3-gait). "
+    parser.add_argument("--folder", help="Run folder under --output (default <scene>-<variant>; R3: <scene>-R3-hybrid). "
                                          "A new name trains a fresh run and leaves earlier runs untouched.")
     parser.add_argument("--steps", type=int, default=200, help="Number of iterations to execute in this session")
     parser.add_argument("--schedule-steps", type=int, default=30001)

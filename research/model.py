@@ -11,7 +11,9 @@ from nerfstudio.models.splatad import SplatADModel, SplatADModelConfig
 from .far_fit import FarFit, choose_phase
 from .gait import average_cycle, floor_planes, gait_cycle, library_cycle, paint, save_cycle, stature_betas
 from .geometry import BodyModel
+from .person_rgb import crop_l1, projected_box, ramp
 from .pose_constraints import PoseConstraints
+from .pose_quality import QualityRules, assess, clean_track, legacy_frames, tallest_boxes
 from .prepare import PEDESTRIANS, read_json, sha256, validate_tracks
 from .smpl_nodes import GAUSSIAN_PARAMETERS, SMPLTrack
 from .smpl_regularization import SMPLRegularizer
@@ -37,6 +39,13 @@ def keypoint_silhouettes(keypoints, min_score, pad=0.1, minimum=6):
             found[(uuid, row.get("camera"), round(float(row["timestamp_s"]), 3))] = (
                 min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin)
     return found
+
+
+def summarize(verdict):
+    """The scene_routes.json fields of a far 4D-Humans check (research.pose_quality.decide)."""
+    return {"far_smpl_good_frames": len(verdict["good_frames"]), "far_smpl_posed_frames": verdict["posed_frames"],
+            "far_smpl_good_fraction": verdict["good_fraction"],
+            "far_smpl_keypoint_error": verdict["median_keypoint_error"], "far_smpl_max_box_px": verdict["max_box_px"]}
 
 
 @dataclass
@@ -65,14 +74,19 @@ class PedestrianModelConfig(SplatADModelConfig):
     """ViTPose keypoints of the manifest observations, written by research.keypoints."""
     keypoints_digest: str = ""
     keypoint_min_score: float = 0.3
-    keypoint_weight: float = 0.05
-    """Far walkers: Geman-McClure penalty of projected SMPL joints against 2D keypoints (box heights)."""
+    keypoint_weight: float = 0.1
+    """Far walkers: Geman-McClure penalty of projected SMPL joints against 2D keypoints (box heights).
+    R3-hybrid doubles it from 0.05: for a far walker the keypoints are what moves a limb."""
     lidar_fit_weight: float = 0.05
     """Far walkers: Geman-McClure penalty of each frame's LiDAR returns to the posed Gaussians (meters)."""
     lidar_fit_frames: int = 4
     """Sweeps per far walker drawn at each step for the LiDAR term."""
     gait_prior_weight: float = 0.05
     """Far walkers: Geman-McClure of each joint's angle from its fitted gait pose, stronger where unseen."""
+    gait_prior_strong_keypoints: int = 8
+    """A frame with this many confident, unoccluded keypoints is well observed ..."""
+    gait_prior_strong_scale: float = 0.3
+    """... and its gait prior is scaled by this, so the image rather than the borrowed gait sets the pose."""
     pose_accel_weight: float = 0.1
     """Far walkers: rotation acceleration (rad) away from the gait over consecutive frames, whole sequence."""
     shape_anchor_weight: float = 0.05
@@ -90,7 +104,24 @@ class PedestrianModelConfig(SplatADModelConfig):
     smpl_min_frames: int = 5
     """Frames with a direct 4D-Humans pose outside the far bin that a track needs to stay SMPL."""
     smpl_min_box_px: float = 80.0
-    """Minimum bbox height for such a frame. Tracks below either limit walk with a borrowed gait cycle."""
+    """Minimum bbox height for such a frame. Tracks below either limit go through the far check below."""
+    far_smpl: bool = True
+    """R3-hybrid: a track that fails the near rule keeps its 4D-Humans pose when enough of its frames are
+    measured, tall enough and agree with ViTPose (research.pose_quality); else it walks the borrowed gait."""
+    far_smpl_min_box_px: float = 50.0
+    far_smpl_unchecked_box_px: float = 80.0
+    far_smpl_max_error: float = 0.15
+    """Median distance of the projected SMPL joints to ViTPose's keypoints, in box heights."""
+    far_smpl_min_fraction: float = 0.4
+    """Share of the track's posed frames that must be good (at least ``smpl_min_frames`` of them)."""
+    person_rgb_weight: float = 0.1
+    """R3-hybrid: L1 of each pedestrian's own crop, averaged over the crop (research.person_rgb)."""
+    person_rgb_start: int = 2000
+    person_rgb_ramp: int = 2000
+    """The crop term is off before ``person_rgb_start`` and reaches its weight ``person_rgb_ramp`` steps later."""
+    person_rgb_scope: Literal["far", "all"] = "far"
+    """``far``: walkers on the borrowed gait and far 4D-Humans tracks; ``all`` adds the near SMPL tracks."""
+    person_rgb_margin: float = 0.1
     ground_path: Path | None = None
     ground_digest: str = ""
     ground_prefit: bool = True
@@ -155,6 +186,10 @@ class PedestrianModel(SplatADModel):
         near_frames, planes = self.ground_inputs(manifest) if r3 else ({}, {})
         quality = self.smpl_quality(manifest) if r3 else {}
         body = BodyModel(cfg.body_path)
+        # Loaded once: the far 4D-Humans check, far SMPL tracks and gait walkers all use them.
+        self.evidence = self.far_evidence() if r3 else ({}, {}, [])
+        tallest = tallest_boxes(manifest) if r3 else {}
+        far_people = []
         replaced = []
         for index, trajectory in enumerate(trajectories):
             uuid = trajectory["uuid"]
@@ -164,10 +199,20 @@ class PedestrianModel(SplatADModel):
             valid = [f for f in track["frames"] if f["valid"]]
             if len(valid) < 2:
                 continue
+            verdict = None
             if r3 and quality.get(uuid, 0) < cfg.smpl_min_frames:
-                # A far or poorly observed pose would drag the mesh; the borrowed gait takes it.
-                self.actor_routes[index]["smpl_rejected"] = f"{quality.get(uuid, 0)} close direct frames"
-                continue
+                if getattr(cfg, "far_smpl", False):
+                    rest = body.canonical(torch.tensor(track["betas"], dtype=torch.float32))[1]
+                    verdict, _ = assess(track, rest.detach().cpu().numpy(), body.parents, tallest,
+                                        self.evidence[0].get(uuid, []), self.quality_rules())
+                if verdict is None or not verdict["keep_4d_humans"]:
+                    # A far or poorly observed pose would drag the mesh; the borrowed gait takes it.
+                    self.actor_routes[index]["smpl_rejected"] = f"{quality.get(uuid, 0)} close direct frames"
+                    if verdict is not None:
+                        self.actor_routes[index].update(far_smpl_checked=summarize(verdict))
+                    continue
+                # Frames between good ones that failed the check are slerped from those good frames.
+                track = clean_track(track, verdict["good_frames"])
             self.person_index[uuid] = len(self.people)
             # Keep the starting LiDAR shuffle identical across rigid and SMPL runs.
             with torch.random.fork_rng(devices=[]):
@@ -187,7 +232,12 @@ class PedestrianModel(SplatADModel):
                 if cfg.smpl_follow_box:
                     self.people[-1].anchor_to(self.box_reader(index))
                     route["follows_box"] = True
-            if r3 and uuid in near_frames:
+            if verdict is not None:
+                # A far 4D-Humans track: never a gait donor, and tied to keypoints, LiDAR and its cuboid floor.
+                self.people[-1].far_smpl = True
+                route.update(representation="smpl_far", **summarize(verdict))
+                far_people.append((len(self.people) - 1, index))
+            elif r3 and uuid in near_frames:
                 person = self.people[-1]
                 person.constraints = PoseConstraints(person, near_frames[uuid], planes.get(uuid, {}),
                                                      metadata["scene_from_world"], cfg.ground_prefit)
@@ -196,6 +246,7 @@ class PedestrianModel(SplatADModel):
         if not replaced and not r3:
             raise ValueError("No selected UUID with at least two valid SMPL poses matched a PandaSet trajectory")
         if r3:
+            self.attach_far_smpl(far_people)
             replaced.extend(self.initialize_gait_people(trajectories, set(replaced), body))
             if not self.people:
                 raise ValueError("R3 found no usable SMPL track and no walker to give a borrowed gait")
@@ -213,13 +264,47 @@ class PedestrianModel(SplatADModel):
 
     def smpl_quality(self, manifest):
         """Per UUID, frames with a direct 4D-Humans pose, outside the far bin, with a tall enough box."""
+        return legacy_frames(manifest, self.config.smpl_min_box_px)
+
+    def quality_rules(self):
         cfg = self.config
-        frames = {}
-        for row in manifest["observations"]:
-            if (row.get("smpl_valid") and row.get("pose_source") == "4d_humans" and row.get("bin") != "far"
-                    and row.get("bbox_height_px", 0) >= cfg.smpl_min_box_px):
-                frames.setdefault(row["uuid"], set()).add(row["frame"])
-        return {uuid: len(found) for uuid, found in frames.items()}
+        return QualityRules(
+            min_box_px=getattr(cfg, "far_smpl_min_box_px", 50.0),
+            unchecked_box_px=getattr(cfg, "far_smpl_unchecked_box_px", 80.0),
+            max_error=getattr(cfg, "far_smpl_max_error", 0.15), min_score=cfg.keypoint_min_score,
+            min_frames=cfg.smpl_min_frames, min_fraction=getattr(cfg, "far_smpl_min_fraction", 0.4))
+
+    def prior_options(self):
+        cfg = self.config
+        return {"strong_keypoints": getattr(cfg, "gait_prior_strong_keypoints", None),
+                "strong_scale": getattr(cfg, "gait_prior_strong_scale", 1.0)}
+
+    def attach_far_smpl(self, far_people):
+        """Far 4D-Humans tracks: keypoint, LiDAR and prior terms around their own (cleaned) pose, the
+        cuboid floor as their ground, and camera colours from the dataset points, as for gait walkers."""
+        cfg = self.config
+        metadata = self.kwargs["metadata"]
+        keypoints, sweeps, lidar_times = self.evidence
+        silhouettes = keypoint_silhouettes(keypoints, cfg.keypoint_min_score)
+        seeds = self.deform_seeds() if far_people else {}
+        for slot, index in far_people:
+            person, route = self.people[slot], self.actor_routes[index]
+            height = float(self.dynamic_actors.actor_sizes[index][2])
+            rows = keypoints.get(person.uuid, [])
+            fit = FarFit(person, rows, sweeps.get(person.uuid, []), metadata["scene_from_world"],
+                         float(metadata["scene_time_offset"]), lidar_times, height, cfg.keypoint_min_score,
+                         occluders=self.occluder_boxes(rows, index, silhouettes), **self.prior_options())
+            if getattr(cfg, "far_ground", True) and person.box_at is not None:
+                person.constraints = PoseConstraints(person, set(person.frame_ids.tolist()),
+                                                     floor_planes(person, height), torch.eye(4), cfg.ground_prefit)
+                route.update(ground="cuboid_floor", stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
+            dataset = seeds.get(person.uuid)
+            if dataset is not None and len(dataset[0]) >= cfg.deform_seed_min_points and person.box_at is not None:
+                points, colours, source = dataset
+                route.update(colour_seed_points=len(points),
+                             colour_matched=round(paint(person, points, colours, len(person.times) // 2), 3))
+            route.update(box_height_m=round(height, 3), **fit.summary(person))
+            self.far_fits[str(slot)] = fit
 
     def box_reader(self, index):
         """Rotations [T, 3, 3] and centers [T, 3] of one actor box, from the trajectory being optimized."""
@@ -262,7 +347,8 @@ class PedestrianModel(SplatADModel):
         index_of = {t["uuid"]: i for i, t in enumerate(trajectories)}
         cycles = []
         for person in self.people:
-            if person.box_at is None:
+            # Far 4D-Humans tracks are too coarse to lend their legs to the scene's gait.
+            if person.box_at is None or getattr(person, "far_smpl", False):
                 continue
             height = float(self.dynamic_actors.actor_sizes[index_of[person.uuid]][2])
             cycle = gait_cycle(person, person.anchor_rotation, person.anchor_position, height)
@@ -302,7 +388,7 @@ class PedestrianModel(SplatADModel):
         metadata = self.kwargs["metadata"]
         cycle = self.gait_cycle(trajectories)
         seeds = self.deform_seeds()
-        keypoints, sweeps, lidar_times = self.far_evidence()
+        keypoints, sweeps, lidar_times = self.evidence
         silhouettes = keypoint_silhouettes(keypoints, cfg.keypoint_min_score)
         all_times = self.dynamic_actors.unique_timestamps
         _, present = self.dynamic_actors.get_boxes2world(all_times, flatten=False)
@@ -343,7 +429,7 @@ class PedestrianModel(SplatADModel):
             rows = keypoints.get(uuid, [])
             fit = FarFit(person, rows, sweeps.get(uuid, []), metadata["scene_from_world"],
                          float(metadata["scene_time_offset"]), lidar_times, height, cfg.keypoint_min_score,
-                         occluders=self.occluder_boxes(rows, index, silhouettes))
+                         occluders=self.occluder_boxes(rows, index, silhouettes), **self.prior_options())
             decided = choose_phase(person, fit, cycle, times, rotations, centers, height, cfg.gait_phase_steps)
             person.exact_velocity = True
             if cfg.far_ground:
@@ -445,6 +531,19 @@ class PedestrianModel(SplatADModel):
         # Fixed SMPL counts preserve the parameter objects and their optimizer contract.
         return nn.Module.load_state_dict(self, state_dict, **kwargs)
 
+    def get_camera_outputs(self, camera):
+        outputs = super().get_camera_outputs(camera)
+        if self.training and self.config.variant == "R3" and getattr(self.config, "person_rgb_weight", 0.0):
+            # The view just rendered, for the per-person crops of person_rgb_loss.
+            from nerfstudio.models.splatfacto import get_viewmat
+
+            with torch.no_grad():
+                world = self.camera_optimizer.apply_to_camera(camera)
+                lens = camera.get_intrinsics_matrices().to(world).reshape(-1, 3, 3)[:1].clone()
+                lens[:, :2] /= self._get_downscale_factor()
+                self.last_camera_view = (get_viewmat(world)[0], lens[0])
+        return outputs
+
     def get_loss_dict(self, outputs, batch, metrics_dict=None):
         if self.training:
             self.last_sensor = "rgb" if "image" in batch else "lidar"
@@ -453,7 +552,49 @@ class PedestrianModel(SplatADModel):
         losses = super().get_loss_dict(outputs, batch, metrics_dict)
         if self.training and self.config.variant == "R3":
             losses.update(self.r3_losses())
+            if "image" in batch:
+                person_rgb = self.person_rgb_loss(outputs, batch)
+                if person_rgb is not None:
+                    losses["r3_person_rgb"] = person_rgb
         return losses
+
+    def person_rgb_loss(self, outputs, batch):
+        """Mean over the pedestrians in this image of the L1 of their own crop (research.person_rgb)."""
+        cfg = self.config
+        weight = getattr(cfg, "person_rgb_weight", 0.0)
+        view = getattr(self, "last_camera_view", None)
+        time = self.last_actor_time
+        if not weight or view is None or time is None or not self.people:
+            return None
+        scale = ramp(self.step, getattr(cfg, "person_rgb_start", 0), getattr(cfg, "person_rgb_ramp", 0))
+        if scale <= 0:
+            return None
+        prediction = outputs["rgb"]
+        height, width = prediction.shape[:2]
+        target = self.composite_with_background(self.get_gt_img(batch["image"]), outputs["background"])
+        target = target[:height, :width]
+        mask = None
+        if "mask" in batch:
+            mask = self._downscale_if_required(batch["mask"]).to(prediction.device)[:height, :width, 0]
+        if getattr(cfg, "person_rgb_scope", "far") == "all":
+            slots = range(len(self.people))
+        else:
+            slots = sorted(int(slot) for slot in self.far_fits)
+        viewmat, lens = view
+        terms = []
+        for slot in slots:
+            person = self.people[slot]
+            with torch.no_grad():
+                vertices, visible = person.mesh_at(time.detach())
+            if not bool(visible):
+                continue
+            box = projected_box(vertices.to(viewmat), viewmat, lens, height, width,
+                                margin=getattr(cfg, "person_rgb_margin", 0.1))
+            if box is not None:
+                terms.append(crop_l1(prediction, target, box, None if mask is None else mask[..., None]))
+        if not terms:
+            return None
+        return torch.stack(terms).mean() * weight * scale
 
     def r3_losses(self):
         cfg = self.config

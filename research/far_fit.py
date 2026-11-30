@@ -103,10 +103,11 @@ class FarFit(nn.Module):
     """Keypoint and LiDAR targets of one far walker, as non-persistent buffers that follow the model."""
 
     def __init__(self, person, keypoints, sweeps, scene_from_world, time_offset, lidar_times, height,
-                 min_score=0.3, occluders=None):
+                 min_score=0.3, occluders=None, strong_keypoints=None, strong_scale=1.0):
         super().__init__()
         times = person.times
         self.occluded_keypoints = 0
+        strong = torch.zeros(len(times), dtype=torch.bool)
         self.register_buffer("scene_rotation", scene_from_world[:3, :3].float().clone(), persistent=False)
         self.register_buffer("scene_origin", scene_from_world[:3, 3].float().clone(), persistent=False)
         smpl = torch.tensor([j for _, j in COCO_TO_SMPL])
@@ -125,6 +126,8 @@ class FarFit(nn.Module):
                     self.occluded_keypoints += int(hidden.sum())
                     weight = torch.where(hidden, torch.zeros_like(weight), weight)
                 if good and weight.sum() > 0:
+                    if strong_keypoints and int((weight > 0).sum()) >= strong_keypoints:
+                        strong[i] = True
                     lens = row["intrinsics"]
                     x1, y1, x2, y2 = row["bbox_xyxy"]
                     rows.append((i, torch.tensor(row["camera_rotation"]), torch.tensor(row["camera_origin"]),
@@ -157,12 +160,15 @@ class FarFit(nn.Module):
         self.register_buffer("lidar_owner", torch.cat(owners) if owners else torch.zeros(0, dtype=torch.long),
                              persistent=False)
 
-        # Gait prior weights [T, 23]: joints and frames without keypoint evidence lean on the gait.
+        # Gait prior weights [T, 23]: joints and frames without keypoint evidence lean on the gait, and
+        # frames with many confident, unoccluded keypoints (``strong_keypoints``) lean on the image.
         seen = torch.zeros(len(times), dtype=torch.bool)
         seen[self.kp_index] = True
         observed = torch.full((23,), UNSEEN_WEIGHT)
         observed[[j - 1 for _, j in COCO_TO_SMPL]] = 1.0
         frames = torch.where(seen, 1.0, UNSEEN_WEIGHT)
+        frames = torch.where(strong, float(strong_scale), frames)
+        self.strong_frames = int(strong.sum())
         self.register_buffer("prior_weight", frames[:, None] * observed / UNSEEN_WEIGHT, persistent=False)
         steady = ((person.frame_ids[1:] - person.frame_ids[:-1] == 1)
                   & (times[1:] - times[:-1] <= 0.2) & (times[1:] > times[:-1]))
@@ -254,6 +260,8 @@ class FarFit(nn.Module):
     @torch.no_grad()
     def summary(self, person):
         result = {"keypoint_observations": self.keypoint_observations, "lidar_frames": self.lidar_frames}
+        if self.strong_frames:
+            result["keypoint_strong_frames"] = self.strong_frames
         if self.occluded_keypoints:
             result["keypoints_occluded"] = self.occluded_keypoints
         if self.keypoint_observations:
