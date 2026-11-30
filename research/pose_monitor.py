@@ -46,6 +46,17 @@ def drift(current, reference, rotation):
             "unit": "deg" if rotation else "cm"}
 
 
+PANDASET_IMAGE = (1920, 1080)
+
+
+def cut_by_frame(row, size=PANDASET_IMAGE):
+    """True when the projected box touches the image border: the person is partly out of view."""
+    if not row.get("bbox_xyxy"):
+        return False
+    x1, y1, x2, y2 = row["bbox_xyxy"]
+    return x1 <= 0 or y1 <= 0 or x2 >= size[0] or y2 >= size[1]
+
+
 def select_observations(manifest, model, cameras):
     rows = [
         row for row in manifest["observations"]
@@ -58,7 +69,7 @@ def select_observations(manifest, model, cameras):
     candidates = preferred or [row for row in rows if row["probe"]] or rows
     return sorted(candidates, key=lambda row: (
         -bool(row.get("silhouette_xy")), -bool(row.get("keypoints")), row.get("limbs_visible") is not True,
-        -row["bbox_height_px"], row["camera"], row["frame"], row["uuid"],
+        cut_by_frame(row), -row["bbox_height_px"], row["camera"], row["frame"], row["uuid"],
     ))[:2]
 
 
@@ -69,7 +80,9 @@ def track_observations(manifest, people, cameras, taken=()):
         if (not row["usable"] or not row["smpl_valid"] or row["uuid"] not in people or row["uuid"] in taken
                 or (row["camera"], row["frame"]) not in cameras):
             continue
-        rank = (row.get("limbs_visible") is not False, row["bbox_height_px"], -row["frame"], row["camera"])
+        # The tallest box is usually the frame where the walker leaves the image; prefer whole views.
+        rank = (row.get("limbs_visible") is not False, not cut_by_frame(row), row["bbox_height_px"],
+                -row["frame"], row["camera"])
         if row["uuid"] not in best or rank > best[row["uuid"]][0]:
             best[row["uuid"]] = (rank, row)
     return [best[uuid][1] for uuid in sorted(best)]

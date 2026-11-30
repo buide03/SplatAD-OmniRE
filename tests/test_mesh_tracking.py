@@ -110,3 +110,14 @@ def test_omnire_drift_uses_only_frames_with_pose():
     drift = omnire_drift(node, initial, 0)
     assert drift["translation"]["max"] == pytest.approx(2)
     assert drift["body"]["max"] == pytest.approx(0)
+
+
+def test_tracked_view_prefers_a_person_inside_the_image_over_a_taller_cut_one():
+    base = {"usable": True, "smpl_valid": True, "uuid": "a", "camera": "front"}
+    rows = [{**base, "frame": 1, "bbox_xyxy": [1880, 400, 1920, 700], "bbox_height_px": 300},
+            {**base, "frame": 2, "bbox_xyxy": [1500, 450, 1600, 650], "bbox_height_px": 200},
+            {**base, "frame": 3, "uuid": "b", "bbox_xyxy": [0, 400, 30, 700], "bbox_height_px": 300}]
+    cameras = {("front", 1), ("front", 2), ("front", 3)}
+    chosen = track_observations({"observations": rows}, {"a", "b"}, cameras)
+    # b is only ever seen cut by the border, so that view stays.
+    assert [(row["uuid"], row["frame"]) for row in chosen] == [("a", 2), ("b", 3)]
