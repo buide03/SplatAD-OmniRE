@@ -5,7 +5,13 @@ const selectRender = byId("run");
 const tabs = [...document.querySelectorAll("[role=tab]")];
 const state = {runs: [], scene: "", mode: "source", camera: "", renderPaths: new Map(), playback: null};
 const cameraLabels = {front_left: "Trước trái", front: "Trước", front_right: "Trước phải"};
-const renderModels = ["SplatAD", "R2", "R3", "OmniRe"];
+const renderModels = ["SplatAD", "R3"];
+
+// Display name from the Drive folder, e.g. "011-R3-gait-v4-step-…" → "R3-v4", "004-R3-4dh-quality" → "R3-4dh".
+function variantLabel(run) {
+  const match = run?.path?.match(/^\d{3}-(.+?)-(?:step-|quality$|pose$)/);
+  return match ? match[1].replace("-gait", "") : run?.variant ?? "";
+}
 const videoPanel = byId("video-panel");
 const fullscreen = byId("fullscreen");
 let sceneMedia = {};
@@ -194,6 +200,7 @@ function drawScene(position) {
     tab.tabIndex = active ? 0 : -1;
     tab.classList.toggle("is-empty", !available);
     tab.title = available ? "" : "Chưa có video";
+    if (tab.dataset.mode !== "source") tab.textContent = variantLabel(views[tab.dataset.mode]) || tab.dataset.mode;
     if (active) videoPanel.setAttribute("aria-labelledby", tab.id);
   }
   const render = state.mode === "source" ? ["R3", "R2", "OmniRe", "SplatAD"].map(name => views[name]).find(Boolean)

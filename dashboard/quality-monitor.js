@@ -3,7 +3,8 @@
   const status = byId("quality-status");
   const view = byId("quality-results");
   const scopes = [["person", "Người đi bộ"], ["vehicle", "Phương tiện"], ["scene", "Toàn cảnh"]];
-  const models = ["SplatAD", "R2", "R3", "OmniRe"];
+  const models = ["SplatAD", "R3"];
+  let labels = {};
   let reports = {};
   let selection;
   let revision = 0;
@@ -30,7 +31,7 @@
     const scope = byId("quality-curve-scope").value;
     const metric = byId("quality-curve-metric").value;
     const series = Object.values(reports).map(report => ({
-      name: report.variant,
+      name: labels[report.variant] ?? report.variant,
       points: report.steps.map(row => [row.step, row.scopes[scope]?.[metric]]).filter(([, y]) => Number.isFinite(y)),
     }));
     drawLineChart(byId("quality-curve"), series, {
@@ -54,9 +55,9 @@
     const present = models.filter(name => reports[name]);
     const rows = Object.fromEntries(present.map(name => [name, reports[name].steps.find(row => row.step === selection)]));
     byId("quality-detail").textContent = `Bước ${decimal(selection, 0)} · PSNR (dB) và SSIM trên ảnh và crop cố định`
-      + " · Số nhỏ là chênh lệch so với SplatAD gốc · OmniRe có số đo ở các checkpoint 2.500 bước";
+      + " · Số nhỏ là chênh lệch so với SplatAD gốc";
     byId("quality-head").replaceChildren(element("th", "Đối tượng"),
-      ...present.map(name => element("th", name === "SplatAD" ? "SplatAD gốc" : name)));
+      ...present.map(name => element("th", name === "SplatAD" ? "SplatAD gốc" : labels[name] ?? name)));
     const table = byId("quality-values");
     for (const previous of [...table.tBodies]) previous.remove();
     const body = table.createTBody();
@@ -112,6 +113,7 @@
     if (revisionAtRequest !== revision) return;
     if (results.some(result => result.status === "rejected")) requestKey = undefined;
     const following = selection === defaultStep(steps());
+    labels = Object.fromEntries(chosen.map(run => [run.variant, variantLabel(run)]));
     reports = Object.fromEntries(results.filter(result => result.status === "fulfilled")
       .map(result => [result.value.variant, result.value]));
     if (following) selection = undefined;

@@ -58,13 +58,13 @@
   async function update({detail: {render, quality}}) {
     const runs = quality ?? [];
     const runId = runs.some(run => run.run_id === render?.run_id) ? render.run_id : runs.at(-1)?.run_id;
-    const group = runs.filter(run => run.run_id === runId);
+    const group = runs.filter(run => run.run_id === runId && renderModels.includes(run.variant));
     const key = group.map(run => `${run.path}/${run.step}`).join("|");
     if (key === requestKey) return;
     requestKey = key;
     const current = ++revision;
     const loaded = await Promise.all(group.map(async run =>
-      [run.variant, (await loadJsonLines(artifact("training.jsonl", run)).catch(() => []))
+      [variantLabel(run), (await loadJsonLines(artifact("training.jsonl", run)).catch(() => []))
         .filter(row => row.sensor !== "lidar")]));
     if (current !== revision) return;
     logs = Object.fromEntries(loaded);

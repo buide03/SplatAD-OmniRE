@@ -185,5 +185,8 @@ tr.selected td { background: var(--accent-soft) }
 .chart-legend span, .chart-tooltip div { display: inline-flex; align-items: center; gap: 6px }
 .chart-legend i, .chart-tooltip i { width: 12px; height: 3px; border-radius: 2px; display: inline-block }
 .chart-tooltip { position: absolute; display: grid; gap: 2px; min-width: 150px; padding: 8px 10px; font-size: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgb(0 0 0 / .08); pointer-events: none; font-variant-numeric: tabular-nums }
-.probe-extra { grid-template-columns: repeat(auto-fill, minmax(160px, 220px)) }
-#probe-results .pose-heading { flex-wrap: wrap }
+.probe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px }
+.probe-card { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 10px 12px }
+.probe-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 8px }
+.probe-panels { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 0 }
+@media (max-width: 520px) { .probe-grid { grid-template-columns: 1fr } }

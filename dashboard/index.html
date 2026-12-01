@@ -32,9 +32,7 @@
           <div role="tablist" aria-label="Video toàn cảnh" class="tabs">
             <button id="source-tab" type="button" role="tab" aria-selected="true" aria-controls="video-panel" data-mode="source">Gốc</button>
             <button id="splatad-tab" type="button" role="tab" aria-selected="false" aria-controls="video-panel" data-mode="SplatAD" tabindex="-1">SplatAD</button>
-            <button id="r2-tab" type="button" role="tab" aria-selected="false" aria-controls="video-panel" data-mode="R2" tabindex="-1">R2</button>
             <button id="r3-tab" type="button" role="tab" aria-selected="false" aria-controls="video-panel" data-mode="R3" tabindex="-1">R3</button>
-            <button id="omnire-tab" type="button" role="tab" aria-selected="false" aria-controls="video-panel" data-mode="OmniRe" tabindex="-1">OmniRe</button>
           </div>
           <div class="video-options">
             <select id="run" aria-label="Chọn bản render" hidden></select>
@@ -77,7 +75,7 @@
       <p id="quality-status" class="empty-note" role="status">Đang tải số liệu RGB…</p>
       <div class="quality-results" id="quality-results" hidden>
         <p id="quality-detail" class="subtle"></p>
-        <div class="quality-table" role="region" aria-label="PSNR và SSIM của SplatAD, R2, R3 và OmniRe" tabindex="0">
+        <div class="quality-table" role="region" aria-label="PSNR và SSIM của SplatAD và R3" tabindex="0">
           <table id="quality-values">
             <thead><tr id="quality-head"><th>Đối tượng</th></tr></thead>
           </table>
@@ -98,53 +96,16 @@
     </section>
     <section id="probe-monitor" class="pose-section" aria-labelledby="probe-title">
       <div class="section-head">
-        <h2 id="probe-title">Metric theo người</h2>
-        <div class="pose-selectors">
-        <select id="probe-clarity" aria-label="Chỉ giữ crop rõ người">
-          <option value="100">Người rõ · cao ≥ 100 px</option>
-          <option value="120">Người rõ · cao ≥ 120 px</option>
-          <option value="80">Người rõ · cao ≥ 80 px</option>
-          <option value="0">Tất cả crop</option>
+        <h2 id="probe-title">So khớp mesh · người rõ</h2>
+        <select id="probe-clarity" aria-label="Ngưỡng người rõ">
+          <option value="100">Cao ≥ 100 px</option>
+          <option value="120">Cao ≥ 120 px</option>
+          <option value="80">Cao ≥ 80 px</option>
         </select>
-        <select id="probe-scope" aria-label="Chọn nhóm người">
-          <option value="all">Tất cả người</option>
-          <option value="smpl">Crop có mesh SMPL</option>
-          <option value="plain">Crop không có mesh</option>
-        </select>
-        </div>
       </div>
-      <p id="probe-status" class="empty-note" role="status">Đang tải metric theo người…</p>
-      <div id="probe-results" hidden>
-        <p id="probe-summary" class="subtle"></p>
-        <div class="quality-table" role="region" aria-label="Metric theo người theo nhóm khoảng cách" tabindex="0">
-          <table id="probe-values">
-            <thead><tr><th>Nhóm</th><th>Mô hình</th><th>Crop</th><th>Người</th><th>PSNR ↑</th><th>SSIM ↑</th>
-              <th>LPIPS ↓</th><th>Lệch LiDAR ↓</th><th>Cao bbox</th></tr></thead>
-          </table>
-        </div>
-        <div class="pose-heading">
-          <h3>So khớp mesh từng crop</h3>
-          <div class="pose-selectors">
-            <select id="probe-model" aria-label="Chọn mô hình" hidden></select>
-            <select id="probe-sort" aria-label="Sắp xếp crop">
-              <option value="largest">Người to trước</option>
-              <option value="frame">Theo khung hình</option>
-              <option value="worst">PSNR thấp trước</option>
-            </select>
-            <select id="probe-observation" aria-label="Chọn crop"></select>
-          </div>
-        </div>
-        <div class="pose-heading">
-          <div id="probe-detail" class="subtle"></div>
-          <button id="probe-jump" class="quiet-button" type="button" hidden>Tới khung hình</button>
-        </div>
-        <div id="probe-panels" class="pose-panels"></div>
-        <p id="probe-note" class="subtle" hidden>Người này dựng bằng Gaussian thường, không có mesh SMPL.</p>
-        <dl id="probe-fit" class="metric-list fit-list" aria-label="Metric của crop" hidden></dl>
-        <div id="probe-extra" class="pose-panels probe-extra"></div>
-        <p class="subtle">IoU mesh và độ cao chân chỉ có ở ô Pose SMPL, vì cần mask người vẽ tay và mặt đường LiDAR;
-          bộ crop này chưa có hai dữ liệu đó.</p>
-      </div>
+      <p id="probe-status" class="empty-note" role="status">Đang tải mesh của người đi bộ…</p>
+      <p id="probe-summary" class="subtle" hidden></p>
+      <div id="probe-grid" class="probe-grid"></div>
     </section>
 
     <section id="training-monitor" class="pose-section" aria-labelledby="training-title">
