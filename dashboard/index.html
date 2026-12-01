@@ -101,8 +101,8 @@
         <h2 id="probe-title">Metric theo người</h2>
         <select id="probe-scope" aria-label="Chọn nhóm người">
           <option value="all">Tất cả người</option>
-          <option value="smpl">Người có SMPL</option>
-          <option value="plain">Người không có SMPL</option>
+          <option value="smpl">Crop có mesh SMPL</option>
+          <option value="plain">Crop không có mesh</option>
         </select>
       </div>
       <p id="probe-status" class="empty-note" role="status">Đang tải metric theo người…</p>
@@ -115,19 +115,27 @@
           </table>
         </div>
         <div class="pose-heading">
-          <h3>Từng crop</h3>
+          <h3>So khớp mesh từng crop</h3>
           <div class="pose-selectors">
             <select id="probe-model" aria-label="Chọn mô hình" hidden></select>
             <select id="probe-sort" aria-label="Sắp xếp crop">
+              <option value="largest">Người to trước</option>
               <option value="frame">Theo khung hình</option>
               <option value="worst">PSNR thấp trước</option>
             </select>
             <select id="probe-observation" aria-label="Chọn crop"></select>
           </div>
         </div>
-        <p id="probe-detail" class="subtle"></p>
+        <div class="pose-heading">
+          <div id="probe-detail" class="subtle"></div>
+          <button id="probe-jump" class="quiet-button" type="button" hidden>Tới khung hình</button>
+        </div>
         <div id="probe-panels" class="pose-panels"></div>
+        <p id="probe-note" class="subtle" hidden>Người này dựng bằng Gaussian thường, không có mesh SMPL.</p>
         <dl id="probe-fit" class="metric-list fit-list" aria-label="Metric của crop" hidden></dl>
+        <div id="probe-extra" class="pose-panels probe-extra"></div>
+        <p class="subtle">IoU mesh và độ cao chân chỉ có ở ô Pose SMPL, vì cần mask người vẽ tay và mặt đường LiDAR;
+          bộ crop này chưa có hai dữ liệu đó.</p>
       </div>
     </section>
 
