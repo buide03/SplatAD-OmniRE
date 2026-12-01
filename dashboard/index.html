@@ -11,6 +11,7 @@
   <script src="/charts.js" defer></script>
   <script src="/pose-monitor.js" defer></script>
   <script src="/quality-monitor.js" defer></script>
+  <script src="/probe-monitor.js" defer></script>
   <script src="/training-monitor.js" defer></script>
 </head>
 <body>
@@ -95,6 +96,41 @@
         <div id="quality-curve" class="curve"></div>
       </div>
     </section>
+    <section id="probe-monitor" class="pose-section" aria-labelledby="probe-title">
+      <div class="section-head">
+        <h2 id="probe-title">Metric theo người</h2>
+        <select id="probe-scope" aria-label="Chọn nhóm người">
+          <option value="all">Tất cả người</option>
+          <option value="smpl">Người có SMPL</option>
+          <option value="plain">Người không có SMPL</option>
+        </select>
+      </div>
+      <p id="probe-status" class="empty-note" role="status">Đang tải metric theo người…</p>
+      <div id="probe-results" hidden>
+        <p id="probe-summary" class="subtle"></p>
+        <div class="quality-table" role="region" aria-label="Metric theo người theo nhóm khoảng cách" tabindex="0">
+          <table id="probe-values">
+            <thead><tr><th>Nhóm</th><th>Mô hình</th><th>Crop</th><th>Người</th><th>PSNR ↑</th><th>SSIM ↑</th>
+              <th>LPIPS ↓</th><th>Lệch LiDAR ↓</th><th>Cao bbox</th></tr></thead>
+          </table>
+        </div>
+        <div class="pose-heading">
+          <h3>Từng crop</h3>
+          <div class="pose-selectors">
+            <select id="probe-model" aria-label="Chọn mô hình" hidden></select>
+            <select id="probe-sort" aria-label="Sắp xếp crop">
+              <option value="frame">Theo khung hình</option>
+              <option value="worst">PSNR thấp trước</option>
+            </select>
+            <select id="probe-observation" aria-label="Chọn crop"></select>
+          </div>
+        </div>
+        <p id="probe-detail" class="subtle"></p>
+        <div id="probe-panels" class="pose-panels"></div>
+        <dl id="probe-fit" class="metric-list fit-list" aria-label="Metric của crop" hidden></dl>
+      </div>
+    </section>
+
     <section id="training-monitor" class="pose-section" aria-labelledby="training-title">
       <div class="section-head">
         <h2 id="training-title">Gradient và loss khi train</h2>
