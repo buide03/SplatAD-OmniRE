@@ -83,24 +83,6 @@ if not hasattr(inspect, "getargspec"):
 from research.pose_memory import limit_vitdet_workspace
 
 limit_vitdet_workspace()
-# OmniRe only matches 4D-Humans to people inside fixed limits. Rebuild its PandaSet module with the limits
-# from the environment (defaults are the originals) so more pedestrians can receive their own pose.
-import importlib
-import os
-
-utils = importlib.import_module("datasets.pandaset.pandaset_human_utils")
-source = inspect.getsource(utils)
-limits = {
-    "W * H * (0.03)**2": f"W * H * ({float(os.environ.get('POSE_MIN_SIDE_FRAC', 0.03))!r})**2",
-    "cam2world[:3, 3]) > 40": f"cam2world[:3, 3]) > {float(os.environ.get('POSE_MAX_DISTANCE_M', 40))!r}",
-    "new_area / original_area < 1/3": f"new_area / original_area < {float(os.environ.get('POSE_MIN_VISIBLE_FRAC', 1 / 3))!r}",
-}
-for old, new in limits.items():
-    if source.count(old) != 1:
-        raise SystemExit(f"pandaset_human_utils.py no longer contains exactly one {old!r}")
-    source = source.replace(old, new)
-exec(compile(source, utils.__file__, "exec"), vars(utils))
-print("OmniRe pose limits:", "; ".join(limits.values()), flush=True)
 stage, scene = sys.argv[1:]
 sys.argv[1:] = ["--dataset", "pandaset", "--data_root", stage, "--scene_ids", scene]
 runpy.run_module("datasets.tools.humanpose_process", run_name="__main__")
