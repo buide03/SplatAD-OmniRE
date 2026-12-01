@@ -38,10 +38,36 @@
     return sets.length > 1 ? key => sets.every(set => set.has(key)) : () => true;
   }
 
+  // "Clear" crops: tall enough, fully inside the 1920×1080 image, and not hidden behind a nearer annotated person.
+  const IMAGE = [1920, 1080];
+  const MAX_COVER = 0.3;
+
+  function annotateCover(observations) {
+    const frames = new Map();
+    for (const row of observations) {
+      const key = `${row.camera}/${row.frame}`;
+      frames.set(key, [...(frames.get(key) ?? []), row]);
+    }
+    for (const row of observations) {
+      const [x1, y1, x2, y2] = row.bbox_xyxy;
+      const area = Math.max((x2 - x1) * (y2 - y1), 1);
+      row.cover = Math.max(0, ...frames.get(`${row.camera}/${row.frame}`)
+        .filter(other => other !== row && other.distance_m < row.distance_m)
+        .map(({bbox_xyxy: [a1, b1, a2, b2]}) =>
+          Math.max(0, Math.min(x2, a2) - Math.max(x1, a1)) * Math.max(0, Math.min(y2, b2) - Math.max(y1, b1)) / area));
+      row.cut = x1 <= 0 || y1 <= 0 || x2 >= IMAGE[0] || y2 >= IMAGE[1];
+    }
+  }
+
+  function clear(row) {
+    const minimum = Number(byId("probe-clarity").value);
+    return !minimum || (row.bbox_height_px >= minimum && !row.cut && row.cover <= MAX_COVER && row.limbs_visible !== false);
+  }
+
   function rows(name) {
     const filter = scopeFilters[byId("probe-scope").value] ?? scopeFilters.all;
     const common = shared();
-    return reports[name].observations.filter(row => filter(row) && common(rowKey(row)));
+    return reports[name].observations.filter(row => clear(row) && filter(row) && common(rowKey(row)));
   }
 
   function drawTable() {
@@ -162,6 +188,21 @@
     }));
   }
 
+  function drawSummary() {
+    const first = models.find(name => reports[name]);
+    if (!first) return;
+    const all = reports[first].observations;
+    const kept = rows(first);
+    const minimum = Number(byId("probe-clarity").value);
+    byId("probe-summary").textContent = (minimum
+      ? `Giữ ${decimal(kept.length, 0)}/${decimal(all.length, 0)} crop rõ người`
+        + ` (cao ≥ ${minimum} px, không chạm mép ảnh, bị người gần hơn che ≤ ${MAX_COVER * 100}%)`
+      : `${decimal(kept.length, 0)} crop`)
+      + ` · ${decimal(new Set(kept.map(row => row.uuid)).size, 0)} người · ${decimal(kept.filter(hasMesh).length, 0)} crop có mesh SMPL`
+      + (models.filter(name => reports[name]).length > 1 ? " · So sánh trên các crop mọi mô hình cùng đo" : "")
+      + " · Lệch LiDAR và cao bbox là trung vị, các cột khác là trung bình";
+  }
+
   function draw() {
     const present = models.filter(name => reports[name]);
     view.hidden = !present.length;
@@ -170,12 +211,7 @@
       status.textContent = "Lượt render này chưa có metric theo người (evaluate --probes).";
       return;
     }
-    const first = reports[present[0]];
-    const smpl = first.observations.filter(hasMesh).length;
-    byId("probe-summary").textContent = `${decimal(first.observations.length, 0)} crop cố định của`
-      + ` ${decimal(new Set(first.observations.map(row => row.uuid)).size, 0)} người · ${decimal(smpl, 0)} crop có mesh SMPL`
-      + (present.length > 1 ? " · So sánh trên các crop mọi mô hình cùng đo" : "")
-      + " · Lệch LiDAR và cao bbox là trung vị, các cột khác là trung bình";
+    drawSummary();
     options(byId("probe-model"), present.map(name => [name, name === "SplatAD" ? "SplatAD gốc" : name]),
       byId("probe-model").value || present.at(-1));
     byId("probe-model").hidden = present.length < 2;
@@ -197,13 +233,15 @@
     runs = {};
     results.forEach((result, index) => {
       if (result.status !== "fulfilled") return;
+      annotateCover(result.value.observations);
       reports[chosen[index].variant] = result.value;
       runs[chosen[index].variant] = chosen[index];
     });
     draw();
   }
 
-  byId("probe-scope").addEventListener("change", () => {
+  for (const id of ["probe-scope", "probe-clarity"]) byId(id).addEventListener("change", () => {
+    drawSummary();
     drawTable();
     drawObservations();
   });

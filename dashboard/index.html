@@ -99,11 +99,19 @@
     <section id="probe-monitor" class="pose-section" aria-labelledby="probe-title">
       <div class="section-head">
         <h2 id="probe-title">Metric theo người</h2>
+        <div class="pose-selectors">
+        <select id="probe-clarity" aria-label="Chỉ giữ crop rõ người">
+          <option value="100">Người rõ · cao ≥ 100 px</option>
+          <option value="120">Người rõ · cao ≥ 120 px</option>
+          <option value="80">Người rõ · cao ≥ 80 px</option>
+          <option value="0">Tất cả crop</option>
+        </select>
         <select id="probe-scope" aria-label="Chọn nhóm người">
           <option value="all">Tất cả người</option>
           <option value="smpl">Crop có mesh SMPL</option>
           <option value="plain">Crop không có mesh</option>
         </select>
+        </div>
       </div>
       <p id="probe-status" class="empty-note" role="status">Đang tải metric theo người…</p>
       <div id="probe-results" hidden>
