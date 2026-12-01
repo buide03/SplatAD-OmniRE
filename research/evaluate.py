@@ -346,8 +346,18 @@ def main():
     evaluate(pipeline, manifest, args.output, probes=args.probes, write_panels=not args.no_panels)
     if record["training"]:
         source = config.get_base_dir() / record["training"]
-        lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
-        included = [line for line in lines if json.loads(line)["step"] <= step]
+        included, broken = [], 0
+        for line in source.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                # A resume after an interrupted write can leave a torn line; the metrics above stay valid.
+                broken += bool(line.strip())
+                continue
+            if row["step"] <= step:
+                included.append(line + "\n")
+        if broken:
+            print(f"Skipped {broken} unreadable line(s) in {source}")
         (args.output / record["training"]).write_text("".join(included), encoding="utf-8")
     dump_json(args.output / "run.json", record)
 
