@@ -514,6 +514,60 @@ def gait_poses(cycle, person, times, rotations, positions, height, phase=0.0, ca
 
 
 @torch.no_grad()
+def fill_ends(person, direct, cycle, height, steps=24, min_travel=0.5, min_speed=0.2, blend_frames=3):
+    """Walk an SMPL track with the gait cycle before its first and after its last direct 4D-Humans pose.
+
+    OmniRe's pose completion holds the first (last) detected pose over the frames before (after) it,
+    so a person detected only once close up slides along with its box, legs frozen. On each end of
+    the contiguous run around those poses, the box path is posed with ``gait_poses``, at the starting
+    phase whose hips and knees best match the direct pose at the boundary; the gait then takes over
+    from the held pose within ``blend_frames`` frames of the boundary. Root and body rotations are
+    replaced, and the root height follows the gait's pelvis bob relative to the boundary. Ends whose
+    box moves less than ``min_travel`` m or slower than ``min_speed`` m/s keep the held pose.
+
+    ``direct`` are pose indices (rows of ``person.times``) with a direct 4D-Humans pose. Both the
+    trained pose and its initial copy change. Returns what was done, for the actor route.
+    """
+    if not direct:
+        return {}
+    first, last = min(direct), max(direct)
+    runs = contiguous_runs(person.frame_ids, person.times)
+    decided = {}
+    for side, boundary in (("head", first), ("tail", last)):
+        start, end = next((s, e) for s, e in runs if s <= boundary < e)
+        index = torch.arange(start, boundary + 1) if side == "head" else torch.arange(boundary, end)
+        if len(index) < 2:
+            continue
+        times = person.times[index]
+        rotations, positions = person.anchor_rotation[index], person.anchor_position[index]
+        travel, seconds = float(path_length(positions)[-1]), float(times[-1] - times[0])
+        if travel < min_travel or travel < min_speed * seconds:
+            decided[f"gait_fill_{side}_skipped"] = f"box moves {travel:.2f} m in {seconds:.1f} s"
+            continue
+        at = len(index) - 1 if side == "head" else 0
+        target = person.initial_body[boundary, list(LEG_ROWS)]
+        best = None
+        for k in range(steps):
+            root, body, shift, _ = gait_poses(cycle, person, times, rotations, positions, height, phase=k / steps)
+            error = float(quat_angle(body[at, list(LEG_ROWS)], target).mean())
+            if best is None or error < best[0]:
+                best = (error, k / steps, root, body, shift)
+        error, phase, root, body, shift = best
+        weight = ((index - boundary).abs().float() / (blend_frames + 1)).clamp(max=1.0)[:, None]
+        new_root = slerp(person.initial_root[index], root, weight)
+        new_body = slerp(person.initial_body[index], body, weight[:, None])
+        lift = (shift[:, 2] - shift[at, 2]) * weight[:, 0]
+        for rotation, value in ((person.root, new_root), (person.initial_root, new_root),
+                                (person.body, new_body), (person.initial_body, new_body)):
+            rotation[index] = value
+        for translation in (person.translation, person.initial_translation):
+            translation[index, 2] += lift
+        decided.update({f"gait_fill_{side}_frames": int((weight > 0).sum()), f"gait_fill_{side}_phase": round(phase, 3),
+                        f"gait_fill_{side}_match_deg": round(math.degrees(error), 1)})
+    return decided
+
+
+@torch.no_grad()
 def paint(person, points, colours, frame):
     """Colour each SMPL Gaussian from the nearest dataset point in the box frame (RGB 0-255)."""
     points = torch.as_tensor(points, dtype=torch.float32)

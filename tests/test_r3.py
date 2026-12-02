@@ -236,7 +236,7 @@ def build_model(module, monkeypatch, variant, observations=None, seeds=None, don
         trans_smooth_weight=0.01, joint_smooth_weight=0.01, knn_weight=0.001, max_scale_weight=0.05,
         sharp_shape_weight=1.0, contact_weight=0.1, slip_weight=0.1,
         smpl_follow_box=True, smpl_min_frames=5, smpl_min_box_px=80.0, smpl_max_distance_m=30.0,
-        smpl_frame_min_px=0.0, smpl_cuboid_ground=False, local_offset_weight=0.01,
+        smpl_frame_min_px=0.0, smpl_cuboid_ground=False, smpl_gait_fill=False, local_offset_weight=0.01,
         deform_seed_path=None, deform_seed_digest="", deform_seed_min_points=64, init_scale=0.2,
         keypoints_path=None, keypoints_digest="", keypoint_min_score=0.3, keypoint_weight=0.05,
         lidar_fit_weight=0.05, lidar_fit_frames=4, gait_phase_steps=24, gait_library=library, far_ground=True,
@@ -982,3 +982,78 @@ def test_r3_refills_small_poses_and_grounds_far_smpl_on_its_cuboid(pedestrian_mo
     assert route["representation"] == "smpl" and route["small_poses_refilled"] == 1
     assert route["ground"] == "cuboid_floor" and "ground_planes" not in route
     torch.testing.assert_close(model.people[0].constraints.offsets, torch.full((11,), 0.5))
+
+
+def held_then_walking(speed=1.4, first_direct=20, frames=31):
+    """A stick-figure SMPL track whose 4D-Humans poses start at ``first_direct``; before it OmniRe's
+    completion holds that first pose while the box slides along x at ``speed``."""
+    track = toy_track("late", frames=frames, period=1.0, axis="y")
+    for i, frame in enumerate(track["frames"]):
+        frame["pose_source"] = "4d_humans" if i >= first_direct else "omnire_interpolation"
+        if i < first_direct:
+            frame["body_quats_wxyz"] = track["frames"][first_direct]["body_quats_wxyz"]
+    person = SMPLTrack(track, chain_body(), torch.eye(4), 0, 13, 0.99, True)
+
+    def box_at(query):
+        query = query.reshape(-1)
+        position = torch.zeros(len(query), 3)
+        position[:, 0] = query * speed
+        return torch.eye(3).repeat(len(query), 1, 1), position
+
+    person.anchor_to(box_at)
+    return person, list(range(first_direct, frames))
+
+
+def hip_range_deg(body):
+    angles = 2 * torch.atan2(body[:, 0, 2], body[:, 0, 0]).rad2deg()
+    return float(angles.max() - angles.min())
+
+
+def test_gait_fill_walks_the_frames_before_the_first_4d_humans_pose():
+    from research.gait import fill_ends
+
+    person, direct = held_then_walking()
+    before = person.initial_body.clone()
+    assert hip_range_deg(before[:20]) == pytest.approx(0, abs=1e-4)  # legs frozen while the box moves
+    decided = fill_ends(person, direct, walking_donor_cycle(), 1.75, steps=12)
+    # Direct poses are untouched; held frames walk, reaching the gait 4 frames before the boundary.
+    torch.testing.assert_close(person.initial_body[20:], before[20:])
+    assert hip_range_deg(person.initial_body[:17]) > 15
+    assert decided["gait_fill_head_frames"] == 20 and "gait_fill_tail_frames" not in decided
+    assert decided["gait_fill_head_match_deg"] < 15  # the phase meets the first direct pose
+    torch.testing.assert_close(person.body, person.initial_body)
+    torch.testing.assert_close(person.root, person.initial_root)
+    # The hand-over is gradual: the frame next to the boundary stays close to the direct pose.
+    step = quat_angle_deg(person.initial_body[19, :2], before[20, :2]).max()
+    assert step < quat_angle_deg(person.initial_body[10, :2], before[20, :2]).max() + 1e-3
+
+
+def test_gait_fill_keeps_the_held_pose_while_the_box_stands_still():
+    from research.gait import fill_ends
+
+    person, direct = held_then_walking(speed=0.0)
+    before = person.initial_body.clone()
+    decided = fill_ends(person, direct, walking_donor_cycle(), 1.75, steps=12)
+    assert "gait_fill_head_skipped" in decided
+    torch.testing.assert_close(person.initial_body, before)
+
+
+def test_r3_gait_fill_is_off_by_default_and_walks_held_frames_when_on(pedestrian_model_class, monkeypatch):
+    def late_track():
+        track = toy_track("smpl", period=0.6)
+        for i, frame in enumerate(track["frames"]):
+            frame["pose_source"] = "4d_humans" if i >= 5 else "omnire_interpolation"
+        return track
+
+    rows = close_rows("smpl", range(5, 11))
+    plain = build_model(pedestrian_model_class, monkeypatch, "R3", observations=rows, tracks=[late_track()])
+    assert not any(key.startswith("gait_fill") for key in plain.actor_routes[1])
+    filled = build_model(pedestrian_model_class, monkeypatch, "R3", observations=rows, tracks=[late_track()],
+                         smpl_gait_fill=True)
+    route = filled.actor_routes[1]
+    assert route["representation"] == "smpl" and route["gait_fill_head_frames"] == 5
+    torch.testing.assert_close(filled.people[0].initial_body[5:], plain.people[0].initial_body[5:])
+    assert not torch.equal(filled.people[0].initial_body[:5], plain.people[0].initial_body[:5])
+    # The far walker still borrows the cycle, and the routes are otherwise unchanged.
+    assert [r["representation"] for r in filled.actor_routes] == ["rigid", "smpl", "smpl_gait", "rigid"]
+    assert filled.actor_routes[2]["gait_donors"] == plain.actor_routes[2]["gait_donors"]

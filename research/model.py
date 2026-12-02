@@ -9,7 +9,8 @@ from torch import nn
 from nerfstudio.models.splatad import SplatADModel, SplatADModelConfig
 
 from .far_fit import FarFit, choose_phase
-from .gait import average_cycle, floor_planes, gait_cycle, library_cycle, paint, save_cycle, stature_betas
+from .gait import (average_cycle, fill_ends, floor_planes, gait_cycle, library_cycle, paint, save_cycle,
+                   stature_betas)
 from .geometry import BodyModel, slerp
 from .pose_constraints import PoseConstraints
 from .prepare import PEDESTRIANS, read_json, sha256, validate_tracks
@@ -138,6 +139,9 @@ class PedestrianModelConfig(SplatADModelConfig):
     interpolating the neighbouring kept poses (0 keeps every pose)."""
     smpl_cuboid_ground: bool = False
     """SMPL tracks without a near observation stand on their annotated cuboid floor, like gait walkers."""
+    smpl_gait_fill: bool = False
+    """SMPL tracks walk with the scene's gait cycle before their first and after their last direct
+    4D-Humans pose, instead of holding that pose while the box moves."""
     ground_path: Path | None = None
     ground_digest: str = ""
     ground_prefit: bool = True
@@ -203,6 +207,22 @@ class PedestrianModel(SplatADModel):
         quality = self.smpl_quality(manifest) if r3 else {}
         body = BodyModel(cfg.body_path)
         replaced = []
+        fill = r3 and cfg.smpl_gait_fill
+        grounded, direct_poses = [], {}
+
+        def ground(person, uuid, index):
+            route = self.actor_routes[index]
+            if uuid in near_frames:
+                person.constraints = PoseConstraints(person, near_frames[uuid], planes.get(uuid, {}),
+                                                     metadata["scene_from_world"], cfg.ground_prefit)
+                route.update(ground_planes=int(person.constraints.valid_planes.sum()),
+                             stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
+            elif cfg.smpl_cuboid_ground and person.box_at is not None:
+                height = float(self.dynamic_actors.actor_sizes[index][2])
+                person.constraints = PoseConstraints(person, set(person.frame_ids.tolist()),
+                                                     floor_planes(person, height), torch.eye(4), prefit=False)
+                route.update(ground="cuboid_floor", stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
+
         for index, trajectory in enumerate(trajectories):
             uuid = trajectory["uuid"]
             if uuid not in selected or not trajectory["deformable"]:
@@ -238,22 +258,27 @@ class PedestrianModel(SplatADModel):
                 if cfg.smpl_follow_box:
                     self.people[-1].anchor_to(self.box_reader(index))
                     route["follows_box"] = True
-            if r3 and uuid in near_frames:
-                person = self.people[-1]
-                person.constraints = PoseConstraints(person, near_frames[uuid], planes.get(uuid, {}),
-                                                     metadata["scene_from_world"], cfg.ground_prefit)
-                route.update(ground_planes=int(person.constraints.valid_planes.sum()),
-                             stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
-            elif r3 and cfg.smpl_cuboid_ground and self.people[-1].box_at is not None:
-                person = self.people[-1]
-                height = float(self.dynamic_actors.actor_sizes[index][2])
-                person.constraints = PoseConstraints(person, set(person.frame_ids.tolist()),
-                                                     floor_planes(person, height), torch.eye(4), prefit=False)
-                route.update(ground="cuboid_floor", stance_frames=int(person.constraints.contact.any(dim=-1).sum()))
+            if fill:
+                # The gait fill changes the poses, so contact and its prefit wait until after it.
+                valid = [f for f in track["frames"] if f["valid"]]
+                direct_poses[uuid] = [i for i, f in enumerate(valid) if f.get("pose_source") == "4d_humans"]
+                grounded.append((self.people[-1], uuid, index))
+            elif r3:
+                ground(self.people[-1], uuid, index)
         if not replaced and not r3:
             raise ValueError("No selected UUID with at least two valid SMPL poses matched a PandaSet trajectory")
         if r3:
-            replaced.extend(self.initialize_gait_people(trajectories, set(replaced), body))
+            cycle = self.gait_cycle(trajectories)
+            for person, uuid, index in grounded:
+                route = self.actor_routes[index]
+                if cycle is None:
+                    route["gait_fill_skipped"] = "no near SMPL walker with a closed leg cycle and no gait library"
+                elif person.box_at is not None:
+                    height = float(self.dynamic_actors.actor_sizes[index][2])
+                    route.update(fill_ends(person, direct_poses[uuid], cycle, height, cfg.gait_phase_steps,
+                                           cfg.gait_min_travel, cfg.gait_min_speed))
+                ground(person, uuid, index)
+            replaced.extend(self.initialize_gait_people(trajectories, set(replaced), body, cycle))
             if not self.people:
                 raise ValueError("R3 found no usable SMPL track and no walker to give a borrowed gait")
             for person in self.people:
@@ -368,11 +393,10 @@ class PedestrianModel(SplatADModel):
             lidar_times, sweeps = load_lidar_frames(cfg.deform_seed_path, cfg.scene_id)
         return keypoints, sweeps, lidar_times
 
-    def initialize_gait_people(self, trajectories, replaced, body):
+    def initialize_gait_people(self, trajectories, replaced, body, cycle):
         """Walking pedestrians without a usable 4D-Humans pose: SMPL posed by the scene's mean gait."""
         cfg = self.config
         metadata = self.kwargs["metadata"]
-        cycle = self.gait_cycle(trajectories)
         seeds = self.deform_seeds()
         keypoints, sweeps, lidar_times = self.far_evidence()
         silhouettes = keypoint_silhouettes(keypoints, cfg.keypoint_min_score)
