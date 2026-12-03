@@ -16,6 +16,13 @@ class Dashboard(SimpleHTTPRequestHandler):
         self.artifacts = artifacts
         super().__init__(*args, directory=str(ASSETS), **kwargs)
 
+    def end_headers(self):
+        # Page scripts and styles: revalidate on every load so an edited dashboard never runs from a stale cache.
+        path = urlsplit(self.path).path
+        if not path.startswith(("/api/", "/artifacts/")):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def do_GET(self):
         self.route(head=False)
 
