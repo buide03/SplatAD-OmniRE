@@ -7,10 +7,10 @@ const state = {runs: [], scene: "", mode: "source", camera: "", renderPaths: new
 const cameraLabels = {front_left: "Trước trái", front: "Trước", front_right: "Trước phải"};
 const renderModels = ["SplatAD", "R3"];
 
-// Display name from the Drive folder, e.g. "011-R3-gait-v4-step-…" → "R3-v4", "004-R3-4dh-quality" → "R3-4dh".
+// Display name: the model (SplatAD, R3, …). Folder suffixes such as "-gait-v4", "-4dh" or "-4dh-fill" only mark
+// which R3 run was trained; the name also keys the chart colors, so it must stay the bare model name.
 function variantLabel(run) {
-  const match = run?.path?.match(/^\d{3}-(.+?)-(?:step-|quality$|pose$)/);
-  return match ? match[1].replace("-gait", "") : run?.variant ?? "";
+  return run?.variant ?? "";
 }
 const videoPanel = byId("video-panel");
 const fullscreen = byId("fullscreen");
